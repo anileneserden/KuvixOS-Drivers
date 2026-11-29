@@ -1,0 +1,13 @@
+{
+    "name": "ehci",
+    "output_file": "ehci",
+    "type": "driver",
+    "sub_type": "kdf",
+    "version": "1.0.0",
+    "author": "Anıl Enes Erden",
+    "includeDirs": [
+        "include"
+    ],
+    "compiler_flags": "-O2 -Wall -Wextra -m32 -ffreestanding -fno-pie -nostdlib",
+    "linker_flags": "-m elf_i386 -nostdlib -T linker.ld"
+}
