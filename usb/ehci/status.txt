@@ -1,0 +1,18 @@
+Üzerinde bulunulan dal: main
+Dalınız "origin/main" ile güncel.
+
+İşleme için hazırlanmamış değişiklikler:
+  (işlenecekleri güncellemek için "git add <dosya>..." kullanın)
+  (çalışma dizinindeki değişiklikleri atmak için
+    "git restore <dosya>..." kullanın)
+	değiştirildi:         include/usb/ehci_usb.h
+	değiştirildi:         src/class/keyboard.c
+	değiştirildi:         src/main.c
+
+İzlenmeyen dosyalar:
+  (işlenecekler arasına koymak için "git add <dosya>..." kullanın)
+	src/class/mass_storage.c
+	src/class/mouse.c
+	status.txt
+
+İşlemeye eklenen değişiklik yok ("git add" ve/veya "git commit -a" kullanın)

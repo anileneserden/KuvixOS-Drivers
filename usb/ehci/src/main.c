@@ -18,11 +18,14 @@ typedef struct __attribute__((packed)) {
     uint8_t  bCSWStatus;
 } usb_msc_csw_t;
 
-static KernelAPI*     g_kapi     = 0;
-static uint32_t       g_op_base  = 0u;
-static ehci_qh_t*     g_async_qh = 0;
-static ehci_hid_kbd_t g_kbd;
-static int            g_kbd_ready = 0;
+static KernelAPI*     g_kapi       = 0;
+static uint32_t       g_op_base    = 0u;
+static ehci_qh_t*     g_async_qh   = 0;
+static uint32_t*      g_frame_list = 0;
+static ehci_hid_kbd_t   g_kbd;
+static int              g_kbd_ready = 0;
+static ehci_hid_mouse_t g_mouse;
+static int              g_mouse_ready = 0;
 
 static uint8_t*       g_kbd_dma_buf = 0;
 static ehci_qtd_t*    g_kbd_qtd     = 0;
@@ -62,8 +65,47 @@ static int ehci_find_usb_device(ehci_usb_find_req_t* req) {
     return -1;
 }
 
+static uint8_t  g_held_usage   = 0u;
+static uint32_t g_repeat_ticks = 0u;
+
+static char kbd_usage_to_char(uint8_t usage, uint8_t mod) {
+    uint8_t shift = (mod & 0x22u) ? 1u : 0u;
+    if (usage >= 0x04u && usage <= 0x1Du) {
+        char base = (char)('a' + (usage - 0x04u));
+        return shift ? (char)(base - 'a' + 'A') : base;
+    }
+    switch (usage) {
+        case 0x1Eu: return shift ? '!' : '1';
+        case 0x1Fu: return shift ? '@' : '2';
+        case 0x20u: return shift ? '#' : '3';
+        case 0x21u: return shift ? '$' : '4';
+        case 0x22u: return shift ? '%' : '5';
+        case 0x23u: return shift ? '^' : '6';
+        case 0x24u: return shift ? '&' : '7';
+        case 0x25u: return shift ? '*' : '8';
+        case 0x26u: return shift ? '(' : '9';
+        case 0x27u: return shift ? ')' : '0';
+        case 0x28u: return '\n';
+        case 0x29u: return 27;
+        case 0x2Au: return '\b';
+        case 0x2Bu: return '\t';
+        case 0x2Cu: return ' ';
+        case 0x2Du: return shift ? '_' : '-';
+        case 0x2Eu: return shift ? '+' : '=';
+        case 0x2Fu: return shift ? '{' : '[';
+        case 0x30u: return shift ? '}' : ']';
+        case 0x31u: return shift ? '|' : '\\';
+        case 0x33u: return shift ? ':' : ';';
+        case 0x34u: return shift ? '"' : '\'';
+        case 0x35u: return shift ? '~' : '`';
+        case 0x36u: return shift ? '<' : ',';
+        case 0x37u: return shift ? '>' : '.';
+        case 0x38u: return shift ? '?' : '/';
+        default:    return 0;
+    }
+}
+
 static char kbd_decode_report_char(const uint8_t rep[8], const uint8_t prev[8]) {
-    uint8_t shift = (rep[0] & 0x22u) ? 1u : 0u;
     for (int idx = 2; idx < 8; idx++) {
         uint8_t usage = rep[idx];
         if (usage == 0u) continue;
@@ -75,42 +117,37 @@ static char kbd_decode_report_char(const uint8_t rep[8], const uint8_t prev[8]) 
                 break;
             }
         }
-        if (was_pressed) continue;
-
-        if (usage >= 0x04u && usage <= 0x1Du) {
-            char base = (char)('a' + (usage - 0x04u));
-            return shift ? (char)(base - 'a' + 'A') : base;
-        }
-        switch (usage) {
-            case 0x1Eu: return shift ? '!' : '1';
-            case 0x1Fu: return shift ? '@' : '2';
-            case 0x20u: return shift ? '#' : '3';
-            case 0x21u: return shift ? '$' : '4';
-            case 0x22u: return shift ? '%' : '5';
-            case 0x23u: return shift ? '^' : '6';
-            case 0x24u: return shift ? '&' : '7';
-            case 0x25u: return shift ? '*' : '8';
-            case 0x26u: return shift ? '(' : '9';
-            case 0x27u: return shift ? ')' : '0';
-            case 0x28u: return '\n';
-            case 0x29u: return 27;
-            case 0x2Au: return '\b';
-            case 0x2Bu: return '\t';
-            case 0x2Cu: return ' ';
-            case 0x2Du: return shift ? '_' : '-';
-            case 0x2Eu: return shift ? '+' : '=';
-            case 0x2Fu: return shift ? '{' : '[';
-            case 0x30u: return shift ? '}' : ']';
-            case 0x31u: return shift ? '|' : '\\';
-            case 0x33u: return shift ? ':' : ';';
-            case 0x34u: return shift ? '"' : '\'';
-            case 0x35u: return shift ? '~' : '`';
-            case 0x36u: return shift ? '<' : ',';
-            case 0x37u: return shift ? '>' : '.';
-            case 0x38u: return shift ? '?' : '/';
-            default:    break;
+        if (!was_pressed) {
+            char ch = kbd_usage_to_char(usage, rep[0]);
+            if (ch != 0) {
+                g_held_usage = usage;
+                g_repeat_ticks = 0u;
+                return ch;
+            }
         }
     }
+
+    if (g_held_usage != 0u) {
+        int still_held = 0;
+        for (int idx = 2; idx < 8; idx++) {
+            if (rep[idx] == g_held_usage) {
+                still_held = 1;
+                break;
+            }
+        }
+
+        if (!still_held) {
+            g_held_usage = 0u;
+            g_repeat_ticks = 0u;
+            return 0;
+        }
+
+        g_repeat_ticks++;
+        if (g_repeat_ticks >= 25u && ((g_repeat_ticks - 25u) % 6u) == 0u) {
+            return kbd_usage_to_char(g_held_usage, rep[0]);
+        }
+    }
+
     return 0;
 }
 
@@ -231,20 +268,123 @@ int ehci_run_control_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* asyn
     return (!halted && !setup_still_active) ? 0 : -1;
 }
 
+static int ehci_run_interrupt_in(KernelAPI* kapi, uint32_t op_base, uint32_t* frame_list,
+                                 uint8_t dev_addr, uint8_t ep_num, uint16_t max_pkt,
+                                 void* buf, uint32_t len, uint8_t* toggle) {
+    static uint8_t*    s_intr_buf  = 0;
+    static ehci_qtd_t* s_intr_qtd  = 0;
+    static ehci_qh_t*  s_intr_qh   = 0;
+    static int         s_intr_init = 0;
+
+    if (!kapi || !kapi->dma_alloc || !frame_list || !buf || len == 0u || op_base == 0u) {
+        return -1;
+    }
+
+    if (!s_intr_init) {
+        s_intr_buf = (uint8_t*)kapi->dma_alloc(64u, 32u);
+        s_intr_qtd = (ehci_qtd_t*)kapi->dma_alloc(sizeof(ehci_qtd_t), 32u);
+        s_intr_qh  = (ehci_qh_t*)kapi->dma_alloc(sizeof(ehci_qh_t), 32u);
+        if (!s_intr_buf || !s_intr_qtd || !s_intr_qh) {
+            return -1;
+        }
+        s_intr_init = 1;
+    }
+
+    uint32_t qh_link = ((uint32_t)s_intr_qh & ~0x1Fu) | EHCI_TYP_QH;
+
+    if (!(s_intr_qtd->token & EHCI_QTD_STATUS_ACTIVE)) {
+        for (uint32_t i = 0; i < 64u; i++) s_intr_buf[i] = 0u;
+
+        uint8_t dt = toggle ? (*toggle & 1u) : 0u;
+        s_intr_qtd->next_qtd     = EHCI_TERMINATE;
+        s_intr_qtd->alt_next_qtd = EHCI_TERMINATE;
+        s_intr_qtd->token        = ehci_make_qtd_token(len, EHCI_QTD_PID_IN, dt, 1u);
+        s_intr_qtd->buf_ptr[0]   = (uint32_t)s_intr_buf;
+        for (int i = 1; i < 5; i++) s_intr_qtd->buf_ptr[i] = 0u;
+
+        s_intr_qh->horiz_link   = EHCI_TERMINATE;
+        s_intr_qh->ep_char      = ((uint32_t)(dev_addr & 0x7Fu))
+                                | (((uint32_t)(ep_num & 0x0Fu)) << 8)
+                                | (0u << 12)
+                                | (((uint32_t)max_pkt & 0x7FFu) << 16)
+                                | (1u << 15);
+        s_intr_qh->ep_caps      = 0u;
+        s_intr_qh->cur_qtd      = 0u;
+        s_intr_qh->next_qtd     = (uint32_t)s_intr_qtd;
+        s_intr_qh->alt_next_qtd = EHCI_TERMINATE;
+        s_intr_qh->token        = 0u;
+        for (int i = 0; i < 5; i++) s_intr_qh->buf_ptr[i] = 0u;
+
+        frame_list[0] = qh_link;
+        volatile uint32_t* usbcmd_reg = (volatile uint32_t*)(op_base + 0x00u);
+        *usbcmd_reg |= (1u << 4);
+    }
+
+    uint32_t timeout = 2000000u;
+    while ((s_intr_qtd->token & EHCI_QTD_STATUS_ACTIVE) &&
+           !(s_intr_qtd->token & EHCI_QTD_STATUS_HALTED) &&
+           timeout > 0u) {
+        timeout--;
+    }
+
+    uint32_t final_tok = s_intr_qtd->token;
+
+    if (final_tok & EHCI_QTD_STATUS_HALTED) {
+        if (kapi->printk) {
+            kapi->printk("[EHCI-MOUSE-ERR] intr tok=%x tmo=%u\n", final_tok, timeout);
+        }
+        return -1;
+    }
+
+    if (final_tok & EHCI_QTD_STATUS_ACTIVE) {
+        return 0;
+    }
+
+    if (kapi->printk) {
+        kapi->printk("[EHCI-INTR-HIT] tok=%x [%x %x %x %x %x]\n",
+                     final_tok, s_intr_buf[0], s_intr_buf[1], s_intr_buf[2],
+                     s_intr_buf[3], s_intr_buf[4]);
+    }
+
+    uint8_t* dst = (uint8_t*)buf;
+    for (uint32_t i = 0; i < len; i++) dst[i] = s_intr_buf[i];
+    if (toggle) *toggle ^= 1u;
+    return 0;
+}
+
 int ehci_run_bulk_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
                            uint8_t dev_addr, uint8_t ep_num, uint16_t max_pkt,
                            uint8_t is_in, void* buf, uint32_t len, uint8_t* toggle) {
+    static uint8_t*    g_mouse_dma_buf  = 0;
+    static ehci_qtd_t* g_mouse_qtd      = 0;
+    static ehci_qh_t*  g_mouse_qh       = 0;
+    static int         g_mouse_dma_init = 0;
+
     if (!kapi || !kapi->dma_alloc || !async_qh || !buf || len == 0u || op_base == 0u) {
         return -1;
     }
 
-    int use_kbd_dma = (is_in && ep_num == g_kbd.ep_in && dev_addr == g_kbd.dev_addr && len == 8u);
+    int use_mouse_dma = (is_in && ep_num == g_mouse.ep_in && dev_addr == g_mouse.dev_addr);
+    int use_kbd_dma   = (is_in && ep_num == g_kbd.ep_in && dev_addr == g_kbd.dev_addr && len == 8u);
     uint32_t alloc_len = (len < 64u) ? 64u : len;
     uint8_t* dma_buf   = 0;
     ehci_qtd_t* qtd    = 0;
     ehci_qh_t* ep_qh   = 0;
 
-    if (use_kbd_dma) {
+    if (use_mouse_dma) {
+        if (!g_mouse_dma_init) {
+            g_mouse_dma_buf = (uint8_t*)kapi->dma_alloc(64u, 32u);
+            g_mouse_qtd     = (ehci_qtd_t*)kapi->dma_alloc(sizeof(ehci_qtd_t), 32u);
+            g_mouse_qh      = (ehci_qh_t*)kapi->dma_alloc(sizeof(ehci_qh_t), 32u);
+            if (!g_mouse_dma_buf || !g_mouse_qtd || !g_mouse_qh) {
+                return -1;
+            }
+            g_mouse_dma_init = 1;
+        }
+        dma_buf = g_mouse_dma_buf;
+        qtd     = g_mouse_qtd;
+        ep_qh   = g_mouse_qh;
+    } else if (use_kbd_dma) {
         if (!g_kbd_dma_init) {
             g_kbd_dma_buf = (uint8_t*)kapi->dma_alloc(64u, 32u);
             g_kbd_qtd     = (ehci_qtd_t*)kapi->dma_alloc(sizeof(ehci_qtd_t), 32u);
@@ -301,27 +441,33 @@ int ehci_run_bulk_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_q
     *async_addr_reg = (uint32_t)ep_qh;
     *usbcmd_reg    |= EHCI_USBCMD_ASYNC_EN;
 
-    uint32_t timeout = 200000u;
+    uint32_t timeout = 1000000u;
     while ((qtd->token & EHCI_QTD_STATUS_ACTIVE) &&
            !(qtd->token & EHCI_QTD_STATUS_HALTED) &&
            timeout > 0u) {
         timeout--;
     }
 
+    uint32_t final_tok = qtd->token;
+
     *async_addr_reg = async_link;
     ep_qh->cur_qtd  = 0u;
     ep_qh->next_qtd = EHCI_TERMINATE;
     ep_qh->token    = 0u;
+    qtd->token      = 0u;
 
-    if (is_in) {
+    int ok = (!(final_tok & EHCI_QTD_STATUS_HALTED) &&
+              !(final_tok & EHCI_QTD_STATUS_ACTIVE)) ? 1 : 0;
+
+    if (ok && is_in) {
         uint8_t* dst = (uint8_t*)buf;
         for (uint32_t i = 0; i < len; i++) {
             dst[i] = dma_buf[i];
         }
     }
 
-    if (toggle && !(qtd->token & EHCI_QTD_STATUS_HALTED)) {
-        uint32_t sent_or_rcvd = len - ((qtd->token >> 16) & 0x7FFFu);
+    if (ok && toggle) {
+        uint32_t sent_or_rcvd = len - ((final_tok >> 16) & 0x7FFFu);
         uint32_t pkts = (sent_or_rcvd + max_pkt - 1u) / max_pkt;
         if (pkts == 0u) pkts = 1u;
         if (pkts & 1u) {
@@ -329,8 +475,25 @@ int ehci_run_bulk_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_q
         }
     }
 
-    return (!(qtd->token & EHCI_QTD_STATUS_HALTED) &&
-            !(qtd->token & EHCI_QTD_STATUS_ACTIVE)) ? 0 : -1;
+    if (use_mouse_dma) {
+        if (final_tok & EHCI_QTD_STATUS_ACTIVE) {
+            return 1;
+        }
+        if (final_tok & EHCI_QTD_STATUS_HALTED) {
+            return -1;
+        }
+        return 0;
+    }
+
+    if (!ok && kapi->printk && dev_addr == g_mouse.dev_addr && ep_num == g_mouse.ep_in) {
+        static uint32_t m_err_cnt = 0u;
+        if ((m_err_cnt++ % 500u) == 0u) {
+            kapi->printk("[EHCI-MOUSE-ERR] tok=%x tmo=%u toggle=%u\n",
+                         final_tok, timeout, (uint32_t)(toggle ? *toggle : 0u));
+        }
+    }
+
+    return ok ? 0 : -1;
 }
 
 static void ehci_test_scsi_storage(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
@@ -401,6 +564,10 @@ static void ehci_test_scsi_storage(KernelAPI* kapi, uint32_t op_base, ehci_qh_t*
                  (uint32_t)csw_rd.bCSWStatus,
                  sec0[0], sec0[1], sec0[2], sec0[3], sec0[4], sec0[5], sec0[6], sec0[7]);
 }
+
+static void ehci_test_scsi_storage(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
+                                   uint8_t dev_addr, uint8_t ep_in, uint8_t ep_out, uint16_t mps,
+                                   const uint8_t* inq);
 
 static void ehci_test_scsi_inquiry(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
                                   uint8_t dev_addr, uint8_t ep_in, uint8_t ep_out, uint16_t mps) {
@@ -515,6 +682,10 @@ static void ehci_enumerate_port(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* as
     for (uint32_t i = 0; i < sizeof(kbd_dev); i++) ((uint8_t*)&kbd_dev)[i] = 0u;
     kbd_dev.dev_addr = new_addr;
 
+    ehci_hid_mouse_t mouse_dev;
+    for (uint32_t i = 0; i < sizeof(mouse_dev); i++) ((uint8_t*)&mouse_dev)[i] = 0u;
+    mouse_dev.dev_addr = new_addr;
+
     if (total_len >= 9u && total_len <= 256u) {
         uint8_t* cfg_buf = (uint8_t*)kapi->dma_alloc(256u, 32u);
         if (cfg_buf) {
@@ -564,6 +735,14 @@ static void ehci_enumerate_port(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* as
                             kbd_dev.ep_in    = ep_addr & 0x0Fu;
                             kbd_dev.max_pkt  = (mps > 0u) ? mps : 8u;
                             kbd_dev.interval = cfg_buf[idx + 6u];
+                        } else if (cur_if_class == 0x03u && cur_if_proto != 0x01u && mouse_dev.ep_in == 0u) {
+                            mouse_dev.if_num   = cur_if_num;
+                            mouse_dev.ep_in    = ep_addr & 0x0Fu;
+                            mouse_dev.max_pkt  = (mps > 0u) ? mps : 8u;
+                            mouse_dev.interval = cfg_buf[idx + 6u];
+                            kapi->printk("[EHCI-MOUSE] ep addr=%u ep=%u mps=%u proto=%u\n",
+                                         (uint32_t)new_addr, (uint32_t)mouse_dev.ep_in,
+                                         (uint32_t)mouse_dev.max_pkt, (uint32_t)cur_if_proto);
                         }
                     }
                 }
@@ -592,6 +771,15 @@ static void ehci_enumerate_port(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* as
         if (ehci_kbd_init(kapi, op_base, async_qh, &kbd_dev) == 0) {
             g_kbd = kbd_dev;
             g_kbd_ready = 1;
+        }
+    }
+
+    if (mouse_dev.ep_in != 0u) {
+        int m_rc = ehci_mouse_init(kapi, op_base, async_qh, &mouse_dev, 1920, 1080);
+        kapi->printk("[EHCI-MOUSE] init rc=%d\n", m_rc);
+        if (m_rc == 0) {
+            g_mouse = mouse_dev;
+            g_mouse_ready = 1;
         }
     }
 }
@@ -629,16 +817,17 @@ static void ehci_setup_schedules(KernelAPI* kapi, uint32_t op_base, uint32_t n_p
 
     *periodic_base_reg = (uint32_t)frame_list;
     *async_addr_reg    = (uint32_t)async_qh;
-    *usbcmd_reg       |= EHCI_USBCMD_ASYNC_EN;
+    *usbcmd_reg       |= EHCI_USBCMD_ASYNC_EN | (1u << 4);
 
     uint32_t timeout = 1000000u;
     while (!(*usbsts_reg & EHCI_USBSTS_ASYNC_ST) && timeout > 0u) {
         timeout--;
     }
 
-    g_kapi     = kapi;
-    g_op_base  = op_base;
-    g_async_qh = async_qh;
+    g_kapi       = kapi;
+    g_op_base    = op_base;
+    g_async_qh   = async_qh;
+    g_frame_list = frame_list;
 
     kapi->printk("[EHCI-DMA] frame_list=%x async_qh=%x PERIODICBASE=%x ASYNCLISTADDR=%x USBSTS=%x\n",
                  (uint32_t)frame_list, (uint32_t)async_qh,
@@ -822,7 +1011,23 @@ static void ehci_scan_pci(KernelAPI* kapi) {
 }
 
 static int my_driver_read(void* buffer, uint32_t size) {
-    if (!buffer || size == 0u || !g_kbd_ready || !g_kapi || !g_async_qh || g_op_base == 0u) {
+    static uint32_t poll_dbg_cnt = 0u;
+
+    if (!g_kapi || !g_async_qh || g_op_base == 0u) {
+        return 0;
+    }
+
+    if ((poll_dbg_cnt++ % 2000u) == 0u && g_kapi->printk) {
+        #if EHCI_DEBUG_MODE == 1
+        g_kapi->printk("[EHCI-READ] enter ready=%d cnt=%u\n", g_mouse_ready, poll_dbg_cnt);
+        #endif
+    }
+
+    if (g_mouse_ready) {
+        (void)ehci_mouse_poll_once(g_kapi, g_op_base, g_async_qh, &g_mouse);
+    }
+
+    if (!buffer || size == 0u || !g_kbd_ready) {
         return 0;
     }
 
@@ -838,6 +1043,10 @@ static int my_driver_read(void* buffer, uint32_t size) {
     }
 
     char ch = kbd_decode_report_char(rep, prev);
+    for (int i = 0; i < 8; i++) {
+        g_kbd.prev_report[i] = rep[i];
+    }
+
     if (ch != 0) {
         ((char*)buffer)[0] = ch;
         return 1;
@@ -860,6 +1069,7 @@ static int my_driver_control(const char* command, void* arg, uint32_t arg_size) 
 
 int driver_init(KernelAPI* kapi, KDF_Operations* ops) {
     if (kapi && kapi->printk) {
+        kapi->printk("[EHCI-BUILD] %s %s\n", __DATE__, __TIME__);
         kapi->printk("EHCI surucusu baslatildi\n");
     }
 

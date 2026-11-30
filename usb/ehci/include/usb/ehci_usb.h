@@ -4,6 +4,10 @@
 #include <stdint.h>
 #include <kernel/kdf.h>
 
+#define EHCI_DEBUG_MODE          0
+#define KBD_DEBUG_MODE           0
+#define MOUSE_DEBUG_MODE         0
+
 #define EHCI_USBCMD_RUN_STOP (1u << 0)
 #define EHCI_USBCMD_HCRESET  (1u << 1)
 #define EHCI_USBCMD_ASYNC_EN (1u << 5)
@@ -68,6 +72,28 @@ typedef struct {
     uint8_t  prev_report[8];
 } ehci_hid_kbd_t;
 
+typedef struct {
+    uint8_t  dev_addr;
+    uint8_t  if_num;
+    uint8_t  ep_in;
+    uint16_t max_pkt;
+    uint8_t  interval;
+    uint8_t  toggle;
+    int32_t  x;
+    int32_t  y;
+    int32_t  max_x;
+    int32_t  max_y;
+    int32_t  last_dx;
+    int32_t  last_dy;
+    uint8_t  buttons;
+    uint8_t  prev_buttons;
+    uint8_t  btn_pressed;
+    uint8_t  btn_held;
+    uint8_t  btn_released;
+    uint32_t idle_poll_cnt;
+    uint8_t  prev_report[4];
+} ehci_hid_mouse_t;
+
 /* Harici sürücüler (ör. rtl8192eu) için USB cihaz bilgisi */
 typedef struct {
     uint8_t  active;
@@ -128,5 +154,13 @@ int ehci_kbd_init(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
 
 int ehci_kbd_poll_once(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
                        ehci_hid_kbd_t* kbd, uint8_t report_out[8]);
+
+int ehci_mouse_init(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
+                    ehci_hid_mouse_t* mouse, int32_t screen_w, int32_t screen_h);
+
+int ehci_mouse_poll_once(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
+                         ehci_hid_mouse_t* mouse);
+
+int ehci_mouse_get_pos(int32_t* out_x, int32_t* out_y, uint8_t* out_buttons);
 
 #endif
