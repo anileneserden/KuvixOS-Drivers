@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <kernel/kdf.h>
+#include <string.h>
 #include <stddef.h>
 
 #ifndef RTC_DEBUG_MODE
@@ -16,19 +17,6 @@ typedef struct {
 } rtc_datetime_t;
 
 static KernelAPI* g_kapi = 0;
-
-static void rtc_log(const char* fmt, ...) {
-#if RTC_DEBUG_MODE == 1
-    if (!g_kapi || !g_kapi->printk) return;
-    __builtin_va_list args;
-    __builtin_va_start(args, fmt);
-    /* printk varyadik imzasına doğrudan paslamak için basit sarmalayıcı */
-    __builtin_va_end(args);
-    (void)fmt;
-#else
-    (void)fmt;
-#endif
-}
 
 static inline uint8_t rtc_read_reg(uint8_t reg) {
     if (!g_kapi || !g_kapi->outb || !g_kapi->inb) {
