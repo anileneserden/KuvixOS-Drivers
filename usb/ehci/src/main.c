@@ -1,5 +1,8 @@
 #include <kernel/kdf.h>
+#include <string.h>
 #include "usb/ehci_usb.h"
+
+#define EHCI_PORTSC_PO (1u << 13)
 
 typedef struct __attribute__((packed)) {
     uint32_t dCBWSignature;
@@ -31,18 +34,13 @@ static uint8_t*       g_kbd_dma_buf = 0;
 static ehci_qtd_t*    g_kbd_qtd     = 0;
 static ehci_qh_t*     g_kbd_qh      = 0;
 static int            g_kbd_dma_init = 0;
+typedef int (*rtc_control_fn_t)(const char* command, void* arg, uint32_t arg_size);
+
 static ehci_usb_dev_info_t g_usb_devs[EHCI_MAX_USB_DEVICES];
 static uint32_t            g_usb_dev_count = 0u;
-
-static int ehci_str_eq(const char* a, const char* b) {
-    if (!a || !b) return 0;
-    uint32_t i = 0u;
-    while (a[i] != '\0' && b[i] != '\0') {
-        if (a[i] != b[i]) return 0;
-        i++;
-    }
-    return (a[i] == '\0' && b[i] == '\0') ? 1 : 0;
-}
+static rtc_control_fn_t    g_rtc_ctrl      = 0;
+static char                g_kbd_ts[24]    = "00-00-0000 00:00:00";
+static uint32_t            g_kbd_ts_tick   = 0u;
 
 static void ehci_record_usb_device(const ehci_usb_dev_info_t* info) {
     if (!info || g_usb_dev_count >= EHCI_MAX_USB_DEVICES) return;
@@ -67,6 +65,27 @@ static int ehci_find_usb_device(ehci_usb_find_req_t* req) {
 
 static uint8_t  g_held_usage   = 0u;
 static uint32_t g_repeat_ticks = 0u;
+
+static const char* kbd_get_timestamp(void) {
+    if (!g_kapi || !g_kapi->getDriverFunction) {
+        return g_kbd_ts;
+    }
+    if (!g_rtc_ctrl) {
+        g_rtc_ctrl = (rtc_control_fn_t)g_kapi->getDriverFunction("rtc", "control");
+    }
+    if (g_rtc_ctrl && ((g_kbd_ts_tick++ % 5000u) == 0u || g_kbd_ts[0] == '0')) {
+        char tmp[24];
+        int rc = g_rtc_ctrl("formatedTime_DD_MM_YYYY_HH_MM_SS", tmp, sizeof(tmp));
+        if (rc > 0 && tmp[0] != '\0') {
+            for (int i = 0; i < 20; i++) {
+                g_kbd_ts[i] = tmp[i];
+                if (tmp[i] == '\0') break;
+            }
+            g_kbd_ts[19] = '\0';
+        }
+    }
+    return g_kbd_ts;
+}
 
 static char kbd_usage_to_char(uint8_t usage, uint8_t mod) {
     uint8_t shift = (mod & 0x22u) ? 1u : 0u;
@@ -106,6 +125,20 @@ static char kbd_usage_to_char(uint8_t usage, uint8_t mod) {
 }
 
 static char kbd_decode_report_char(const uint8_t rep[8], const uint8_t prev[8]) {
+    if (g_held_usage != 0u) {
+        int still_held = 0;
+        for (int idx = 2; idx < 8; idx++) {
+            if (rep[idx] == g_held_usage) {
+                still_held = 1;
+                break;
+            }
+        }
+        if (!still_held) {
+            g_held_usage = 0u;
+            g_repeat_ticks = 0u;
+        }
+    }
+
     for (int idx = 2; idx < 8; idx++) {
         uint8_t usage = rep[idx];
         if (usage == 0u) continue;
@@ -124,27 +157,6 @@ static char kbd_decode_report_char(const uint8_t rep[8], const uint8_t prev[8]) 
                 g_repeat_ticks = 0u;
                 return ch;
             }
-        }
-    }
-
-    if (g_held_usage != 0u) {
-        int still_held = 0;
-        for (int idx = 2; idx < 8; idx++) {
-            if (rep[idx] == g_held_usage) {
-                still_held = 1;
-                break;
-            }
-        }
-
-        if (!still_held) {
-            g_held_usage = 0u;
-            g_repeat_ticks = 0u;
-            return 0;
-        }
-
-        g_repeat_ticks++;
-        if (g_repeat_ticks >= 25u && ((g_repeat_ticks - 25u) % 6u) == 0u) {
-            return kbd_usage_to_char(g_held_usage, rep[0]);
         }
     }
 
@@ -268,90 +280,6 @@ int ehci_run_control_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* asyn
     return (!halted && !setup_still_active) ? 0 : -1;
 }
 
-static int ehci_run_interrupt_in(KernelAPI* kapi, uint32_t op_base, uint32_t* frame_list,
-                                 uint8_t dev_addr, uint8_t ep_num, uint16_t max_pkt,
-                                 void* buf, uint32_t len, uint8_t* toggle) {
-    static uint8_t*    s_intr_buf  = 0;
-    static ehci_qtd_t* s_intr_qtd  = 0;
-    static ehci_qh_t*  s_intr_qh   = 0;
-    static int         s_intr_init = 0;
-
-    if (!kapi || !kapi->dma_alloc || !frame_list || !buf || len == 0u || op_base == 0u) {
-        return -1;
-    }
-
-    if (!s_intr_init) {
-        s_intr_buf = (uint8_t*)kapi->dma_alloc(64u, 32u);
-        s_intr_qtd = (ehci_qtd_t*)kapi->dma_alloc(sizeof(ehci_qtd_t), 32u);
-        s_intr_qh  = (ehci_qh_t*)kapi->dma_alloc(sizeof(ehci_qh_t), 32u);
-        if (!s_intr_buf || !s_intr_qtd || !s_intr_qh) {
-            return -1;
-        }
-        s_intr_init = 1;
-    }
-
-    uint32_t qh_link = ((uint32_t)s_intr_qh & ~0x1Fu) | EHCI_TYP_QH;
-
-    if (!(s_intr_qtd->token & EHCI_QTD_STATUS_ACTIVE)) {
-        for (uint32_t i = 0; i < 64u; i++) s_intr_buf[i] = 0u;
-
-        uint8_t dt = toggle ? (*toggle & 1u) : 0u;
-        s_intr_qtd->next_qtd     = EHCI_TERMINATE;
-        s_intr_qtd->alt_next_qtd = EHCI_TERMINATE;
-        s_intr_qtd->token        = ehci_make_qtd_token(len, EHCI_QTD_PID_IN, dt, 1u);
-        s_intr_qtd->buf_ptr[0]   = (uint32_t)s_intr_buf;
-        for (int i = 1; i < 5; i++) s_intr_qtd->buf_ptr[i] = 0u;
-
-        s_intr_qh->horiz_link   = EHCI_TERMINATE;
-        s_intr_qh->ep_char      = ((uint32_t)(dev_addr & 0x7Fu))
-                                | (((uint32_t)(ep_num & 0x0Fu)) << 8)
-                                | (0u << 12)
-                                | (((uint32_t)max_pkt & 0x7FFu) << 16)
-                                | (1u << 15);
-        s_intr_qh->ep_caps      = 0u;
-        s_intr_qh->cur_qtd      = 0u;
-        s_intr_qh->next_qtd     = (uint32_t)s_intr_qtd;
-        s_intr_qh->alt_next_qtd = EHCI_TERMINATE;
-        s_intr_qh->token        = 0u;
-        for (int i = 0; i < 5; i++) s_intr_qh->buf_ptr[i] = 0u;
-
-        frame_list[0] = qh_link;
-        volatile uint32_t* usbcmd_reg = (volatile uint32_t*)(op_base + 0x00u);
-        *usbcmd_reg |= (1u << 4);
-    }
-
-    uint32_t timeout = 2000000u;
-    while ((s_intr_qtd->token & EHCI_QTD_STATUS_ACTIVE) &&
-           !(s_intr_qtd->token & EHCI_QTD_STATUS_HALTED) &&
-           timeout > 0u) {
-        timeout--;
-    }
-
-    uint32_t final_tok = s_intr_qtd->token;
-
-    if (final_tok & EHCI_QTD_STATUS_HALTED) {
-        if (kapi->printk) {
-            kapi->printk("[EHCI-MOUSE-ERR] intr tok=%x tmo=%u\n", final_tok, timeout);
-        }
-        return -1;
-    }
-
-    if (final_tok & EHCI_QTD_STATUS_ACTIVE) {
-        return 0;
-    }
-
-    if (kapi->printk) {
-        kapi->printk("[EHCI-INTR-HIT] tok=%x [%x %x %x %x %x]\n",
-                     final_tok, s_intr_buf[0], s_intr_buf[1], s_intr_buf[2],
-                     s_intr_buf[3], s_intr_buf[4]);
-    }
-
-    uint8_t* dst = (uint8_t*)buf;
-    for (uint32_t i = 0; i < len; i++) dst[i] = s_intr_buf[i];
-    if (toggle) *toggle ^= 1u;
-    return 0;
-}
-
 int ehci_run_bulk_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
                            uint8_t dev_addr, uint8_t ep_num, uint16_t max_pkt,
                            uint8_t is_in, void* buf, uint32_t len, uint8_t* toggle) {
@@ -441,7 +369,7 @@ int ehci_run_bulk_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_q
     *async_addr_reg = (uint32_t)ep_qh;
     *usbcmd_reg    |= EHCI_USBCMD_ASYNC_EN;
 
-    uint32_t timeout = 1000000u;
+    uint32_t timeout = use_kbd_dma ? 250000u : 1000000u;
     while ((qtd->token & EHCI_QTD_STATUS_ACTIVE) &&
            !(qtd->token & EHCI_QTD_STATUS_HALTED) &&
            timeout > 0u) {
@@ -450,10 +378,13 @@ int ehci_run_bulk_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_q
 
     uint32_t final_tok = qtd->token;
 
-    *async_addr_reg = async_link;
+    if (final_tok & EHCI_QTD_STATUS_ACTIVE) {
+        qtd->token &= ~EHCI_QTD_STATUS_ACTIVE;
+    }
     ep_qh->cur_qtd  = 0u;
     ep_qh->next_qtd = EHCI_TERMINATE;
     ep_qh->token    = 0u;
+    *async_addr_reg = async_link;
     qtd->token      = 0u;
 
     int ok = (!(final_tok & EHCI_QTD_STATUS_HALTED) &&
@@ -485,10 +416,28 @@ int ehci_run_bulk_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_q
         return 0;
     }
 
+    if (use_kbd_dma) {
+        if (final_tok & EHCI_QTD_STATUS_ACTIVE) {
+            return 1;
+        }
+        if (final_tok & EHCI_QTD_STATUS_HALTED) {
+            return -1;
+        }
+        return 0;
+    }
+
     if (!ok && kapi->printk && dev_addr == g_mouse.dev_addr && ep_num == g_mouse.ep_in) {
         static uint32_t m_err_cnt = 0u;
         if ((m_err_cnt++ % 500u) == 0u) {
             kapi->printk("[EHCI-MOUSE-ERR] tok=%x tmo=%u toggle=%u\n",
+                         final_tok, timeout, (uint32_t)(toggle ? *toggle : 0u));
+        }
+    }
+
+    if (!ok && kapi->printk && use_kbd_dma) {
+        static uint32_t k_err_cnt = 0u;
+        if ((k_err_cnt++ % 5000u) == 0u) {
+            kapi->printk("[EHCI-KBD-ERR] tok=%x tmo=%u dt=%u\n",
                          final_tok, timeout, (uint32_t)(toggle ? *toggle : 0u));
         }
     }
@@ -565,10 +514,6 @@ static void ehci_test_scsi_storage(KernelAPI* kapi, uint32_t op_base, ehci_qh_t*
                  sec0[0], sec0[1], sec0[2], sec0[3], sec0[4], sec0[5], sec0[6], sec0[7]);
 }
 
-static void ehci_test_scsi_storage(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
-                                   uint8_t dev_addr, uint8_t ep_in, uint8_t ep_out, uint16_t mps,
-                                   const uint8_t* inq);
-
 static void ehci_test_scsi_inquiry(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
                                   uint8_t dev_addr, uint8_t ep_in, uint8_t ep_out, uint16_t mps) {
     uint8_t t_out = 0u;
@@ -606,7 +551,14 @@ static void ehci_test_scsi_inquiry(KernelAPI* kapi, uint32_t op_base, ehci_qh_t*
 
 static void ehci_enumerate_port(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
                                 uint32_t port_idx, uint8_t new_addr) {
-    kapi->printk("[EHCI-ENUM] port=%u adres=%u taraniyor...\n", port_idx, (uint32_t)new_addr);
+    uint32_t portsc_now = *(volatile uint32_t*)(op_base + 0x44u + (4u * port_idx));
+    kapi->printk("[EHCI-ENUM] port=%u adres=%u taraniyor (PORTSC=%x)...\n",
+                 port_idx, (uint32_t)new_addr, portsc_now);
+
+    if (portsc_now & EHCI_PORTSC_PO) {
+        kapi->printk("[EHCI-ENUM] port=%u companion kontrolcude (PO=1), atlaniyor\n", port_idx);
+        return;
+    }
 
     uint8_t desc[18];
     for (int i = 0; i < 18; i++) desc[i] = 0u;
@@ -627,6 +579,13 @@ static void ehci_enumerate_port(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* as
                  desc[8], desc[9], desc[10], desc[11], desc[12], desc[13], desc[14], desc[15],
                  desc[16], desc[17]);
 
+    if (rc != 0) {
+        uint32_t after_portsc = *(volatile uint32_t*)(op_base + 0x44u + (4u * port_idx));
+        kapi->printk("[EHCI-ENUM] port=%u GET_DESC basarisiz, PORTSC=%x PED=%u\n",
+                     port_idx, after_portsc, (after_portsc & EHCI_PORTSC_PED) ? 1u : 0u);
+        return;
+    }
+
     uint16_t vid = (uint16_t)desc[8] | ((uint16_t)desc[9] << 8);
     uint16_t pid = (uint16_t)desc[10] | ((uint16_t)desc[11] << 8);
     kapi->printk("[EHCI-ENUM] VID=%x PID=%x class=%x sub=%x proto=%x\n",
@@ -643,6 +602,9 @@ static void ehci_enumerate_port(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* as
     rc = ehci_run_control_transfer(kapi, op_base, async_qh, 0u, 64u,
                                    &set_addr, 0, 0u, 0u);
     kapi->printk("[EHCI-ENUM] SET_ADDRESS(%u) rc=%d\n", (uint32_t)new_addr, rc);
+    if (rc != 0) {
+        return;
+    }
 
     for (volatile uint32_t d = 0; d < 200000u; d++) {
     }
@@ -675,6 +637,7 @@ static void ehci_enumerate_port(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* as
     uint16_t bulk_mps = 512u;
 
     uint8_t cur_if_class = 0u;
+    uint8_t cur_if_sub   = 0u;
     uint8_t cur_if_proto = 0u;
     uint8_t cur_if_num   = 0u;
 
@@ -710,10 +673,11 @@ static void ehci_enumerate_port(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* as
                 if (bType == 0x04u && idx + 7u < total_len) {
                     cur_if_num   = cfg_buf[idx + 2u];
                     cur_if_class = cfg_buf[idx + 5u];
+                    cur_if_sub   = cfg_buf[idx + 6u];
                     cur_if_proto = cfg_buf[idx + 7u];
                     kapi->printk("[EHCI-IF] if_num=%u alt=%u class=%x sub=%x proto=%x eps=%u\n",
                                  cfg_buf[idx + 2u], cfg_buf[idx + 3u],
-                                 cur_if_class, cfg_buf[idx + 6u], cur_if_proto,
+                                 cur_if_class, cur_if_sub, cur_if_proto,
                                  cfg_buf[idx + 4u]);
                 } else if (bType == 0x05u && idx + 6u < total_len) {
                     uint8_t ep_addr = cfg_buf[idx + 2u];
@@ -750,6 +714,23 @@ static void ehci_enumerate_port(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* as
             }
         }
     }
+
+    ehci_usb_dev_info_t dev_info;
+    for (uint32_t i = 0; i < sizeof(dev_info); i++) ((uint8_t*)&dev_info)[i] = 0u;
+    dev_info.active       = 1u;
+    dev_info.dev_addr     = new_addr;
+    dev_info.vid          = vid;
+    dev_info.pid          = pid;
+    dev_info.dev_class    = desc[4];
+    dev_info.dev_subclass = desc[5];
+    dev_info.dev_protocol = desc[6];
+    dev_info.if_class     = cur_if_class;
+    dev_info.if_subclass  = cur_if_sub;
+    dev_info.if_protocol  = cur_if_proto;
+    dev_info.ep_in        = ep_in_num;
+    dev_info.ep_out       = ep_out_num;
+    dev_info.bulk_mps     = bulk_mps;
+    ehci_record_usb_device(&dev_info);
 
     uint8_t cfg_val = (cfg_hdr[5] != 0u) ? cfg_hdr[5] : 1u;
     usb_setup_pkt_t set_cfg = {
@@ -870,7 +851,10 @@ static void ehci_reset_port(KernelAPI* kapi, uint32_t op_base, uint32_t port_idx
     for (volatile uint32_t d = 0; d < 200000u; d++) {
     }
 
-    kapi->printk("[EHCI-PORT] port=%u reset sonrasi PORTSC=%x\n", port_idx, *portsc_reg);
+    kapi->printk("[EHCI-PORT] port=%u reset sonrasi PORTSC=%x PED=%u PO=%u\n",
+                 port_idx, *portsc_reg,
+                 (*portsc_reg & EHCI_PORTSC_PED) ? 1u : 0u,
+                 (*portsc_reg & EHCI_PORTSC_PO) ? 1u : 0u);
 }
 
 static int ehci_reset_and_start(KernelAPI* kapi, uint32_t op_base) {
@@ -1013,8 +997,16 @@ static void ehci_scan_pci(KernelAPI* kapi) {
 static int my_driver_read(void* buffer, uint32_t size) {
     static uint32_t poll_dbg_cnt = 0u;
 
+    static int seen_first_read = 0;
+
     if (!g_kapi || !g_async_qh || g_op_base == 0u) {
         return 0;
+    }
+
+    if (!seen_first_read && g_kapi->printk) {
+        seen_first_read = 1;
+        g_kapi->printk("[EHCI-READ-1] kbd_ready=%d mouse_ready=%d size=%u\n",
+                       g_kbd_ready, g_mouse_ready, size);
     }
 
     if ((poll_dbg_cnt++ % 2000u) == 0u && g_kapi->printk) {
@@ -1031,23 +1023,31 @@ static int my_driver_read(void* buffer, uint32_t size) {
         return 0;
     }
 
-    uint8_t prev[8];
+    uint8_t prev_rep[8];
     for (int i = 0; i < 8; i++) {
-        prev[i] = g_kbd.prev_report[i];
+        prev_rep[i] = g_kbd.prev_report[i];
     }
 
     uint8_t rep[8];
     int rc = ehci_kbd_poll_once(g_kapi, g_op_base, g_async_qh, &g_kbd, rep);
     if (rc != 0) {
+        if (rc < 0) {
+            static uint32_t kbd_err_cnt = 0u;
+            if ((kbd_err_cnt++ % 5000u) == 0u && g_kapi->printk) {
+                g_kapi->printk("[EHCI-KBD-RC] rc=%d\n", rc);
+            }
+        }
         return 0;
     }
 
-    char ch = kbd_decode_report_char(rep, prev);
-    for (int i = 0; i < 8; i++) {
-        g_kbd.prev_report[i] = rep[i];
-    }
+    char ch = kbd_decode_report_char(rep, prev_rep);
 
     if (ch != 0) {
+        if (g_kapi && g_kapi->printk) {
+            const char* ts = kbd_get_timestamp();
+            g_kapi->printk("[KBD-T] [%s] ch=%c (0x%x)\n",
+                           ts, (unsigned char)ch, (uint32_t)(uint8_t)ch);
+        }
         ((char*)buffer)[0] = ch;
         return 1;
     }
@@ -1061,16 +1061,38 @@ static int my_driver_write(const void* buffer, uint32_t size) {
 }
 
 static int my_driver_control(const char* command, void* arg, uint32_t arg_size) {
-    (void)command;
-    (void)arg;
-    (void)arg_size;
-    return 0;
+    if (!command || !arg) return -1;
+
+    if (strequal(command, "usb_find_dev")) {
+        if (arg_size < sizeof(ehci_usb_find_req_t)) return -1;
+        return ehci_find_usb_device((ehci_usb_find_req_t*)arg);
+    }
+
+    if (strequal(command, "usb_ctrl")) {
+        if (arg_size < sizeof(ehci_usb_ctrl_req_t)) return -1;
+        ehci_usb_ctrl_req_t* req = (ehci_usb_ctrl_req_t*)arg;
+        return ehci_run_control_transfer(g_kapi, g_op_base, g_async_qh,
+                                         req->dev_addr, req->max_pkt, &req->setup,
+                                         req->data_buf, req->data_len, req->is_in);
+    }
+
+    if (strequal(command, "usb_bulk")) {
+        if (arg_size < sizeof(ehci_usb_bulk_req_t)) return -1;
+        ehci_usb_bulk_req_t* req = (ehci_usb_bulk_req_t*)arg;
+        return ehci_run_bulk_transfer(g_kapi, g_op_base, g_async_qh,
+                                      req->dev_addr, req->ep_num, req->max_pkt,
+                                      req->is_in, req->buf, req->len, req->toggle);
+    }
+
+    return -1;
 }
 
 int driver_init(KernelAPI* kapi, KDF_Operations* ops) {
     if (kapi && kapi->printk) {
         kapi->printk("[EHCI-BUILD] %s %s\n", __DATE__, __TIME__);
         kapi->printk("EHCI surucusu baslatildi\n");
+        kapi->printk("[EHCI-DBG-CFG] EHCI=%d KBD=%d MOUSE=%d\n",
+                     EHCI_DEBUG_MODE, KBD_DEBUG_MODE, MOUSE_DEBUG_MODE);
     }
 
     if (ops) {

@@ -5,7 +5,7 @@
 #include <kernel/kdf.h>
 
 #define EHCI_DEBUG_MODE          0
-#define KBD_DEBUG_MODE           0
+#define KBD_DEBUG_MODE           1
 #define MOUSE_DEBUG_MODE         0
 
 #define EHCI_USBCMD_RUN_STOP (1u << 0)

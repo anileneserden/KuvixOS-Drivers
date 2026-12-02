@@ -70,6 +70,14 @@ int ehci_kbd_poll_once(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
     }
 
     if (rc == 0) {
+        int all_zero_keys = 1;
+        for (int i = 2; i < 8; i++) {
+            if (buf[i] != 0u) {
+                all_zero_keys = 0;
+                break;
+            }
+        }
+
         int changed = 0;
         for (int i = 0; i < 8; i++) {
             if (buf[i] != kbd->prev_report[i]) {
@@ -78,7 +86,12 @@ int ehci_kbd_poll_once(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
             }
         }
         if (!changed) {
-            return 0;
+            if (all_zero_keys) {
+                for (int i = 0; i < 8; i++) {
+                    kbd->prev_report[i] = 0u;
+                }
+            }
+            return 1;
         }
 
 #if KBD_DEBUG_MODE == 1
