@@ -14,6 +14,9 @@
 #define EHCI_USBSTS_HCHALTED (1u << 12)
 #define EHCI_USBSTS_ASYNC_ST (1u << 15)
 
+#define EHCI_QH_EP_CHAR_DTC  (1u << 14)
+#define EHCI_QH_EP_CHAR_H    (1u << 15)
+
 #define EHCI_PORTSC_CCS      (1u << 0)
 #define EHCI_PORTSC_CSC      (1u << 1)
 #define EHCI_PORTSC_PED      (1u << 2)

@@ -347,16 +347,24 @@ int ehci_run_bulk_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_q
     qtd->buf_ptr[0]   = (uint32_t)dma_buf;
     for (int i = 1; i < 5; i++) qtd->buf_ptr[i] = 0u;
 
+    uint32_t portsc0 = *(volatile uint32_t*)(op_base + 0x44u);
+    uint32_t line_st = (portsc0 >> 10) & 0x3u;
+    uint8_t dev_speed = (line_st == 1u) ? 1u : ((portsc0 & (1u << 9)) ? 2u : 0u);
+    uint32_t eps_field  = ((uint32_t)(dev_speed & 0x3u)) << 12;
+    uint32_t mult_field = (dev_speed == 2u) ? (1u << 30) : 0u;
+    uint32_t split_caps = (dev_speed == 1u) ? (0x1Cu << 8) : 0u;
+
     uint32_t async_link = ((uint32_t)async_qh & ~0x1Fu) | EHCI_TYP_QH;
     uint32_t ep_link    = ((uint32_t)ep_qh & ~0x1Fu) | EHCI_TYP_QH;
 
     ep_qh->horiz_link   = ep_link;
     ep_qh->ep_char      = ((uint32_t)(dev_addr & 0x7Fu))
                         | (((uint32_t)(ep_num & 0x0Fu)) << 8)
-                        | (2u << 12)
+                        | eps_field
                         | (((uint32_t)max_pkt & 0x7FFu) << 16)
-                        | (1u << 15);
-    ep_qh->ep_caps      = 0u;
+                        | EHCI_QH_EP_CHAR_DTC
+                        | EHCI_QH_EP_CHAR_H;
+    ep_qh->ep_caps      = mult_field | split_caps;
     ep_qh->cur_qtd      = 0u;
     ep_qh->next_qtd     = (uint32_t)qtd;
     ep_qh->alt_next_qtd = EHCI_TERMINATE;
@@ -1060,15 +1068,24 @@ static int my_driver_write(const void* buffer, uint32_t size) {
     return 0;
 }
 
+static int ehci_string_equal(const char* left, const char* right) {
+    if (!left || !right) return 0;
+    while (*left && *left == *right) {
+        left++;
+        right++;
+    }
+    return *left == *right;
+}
+
 static int my_driver_control(const char* command, void* arg, uint32_t arg_size) {
     if (!command || !arg) return -1;
 
-    if (strequal(command, "usb_find_dev")) {
+    if (ehci_string_equal(command, "usb_find_dev")) {
         if (arg_size < sizeof(ehci_usb_find_req_t)) return -1;
         return ehci_find_usb_device((ehci_usb_find_req_t*)arg);
     }
 
-    if (strequal(command, "usb_ctrl")) {
+    if (ehci_string_equal(command, "usb_ctrl")) {
         if (arg_size < sizeof(ehci_usb_ctrl_req_t)) return -1;
         ehci_usb_ctrl_req_t* req = (ehci_usb_ctrl_req_t*)arg;
         return ehci_run_control_transfer(g_kapi, g_op_base, g_async_qh,
@@ -1076,12 +1093,21 @@ static int my_driver_control(const char* command, void* arg, uint32_t arg_size) 
                                          req->data_buf, req->data_len, req->is_in);
     }
 
-    if (strequal(command, "usb_bulk")) {
+    if (ehci_string_equal(command, "usb_bulk")) {
         if (arg_size < sizeof(ehci_usb_bulk_req_t)) return -1;
         ehci_usb_bulk_req_t* req = (ehci_usb_bulk_req_t*)arg;
         return ehci_run_bulk_transfer(g_kapi, g_op_base, g_async_qh,
                                       req->dev_addr, req->ep_num, req->max_pkt,
                                       req->is_in, req->buf, req->len, req->toggle);
+    }
+
+    if (ehci_string_equal(command, "usb_mouse_state")) {
+        if (arg_size < sizeof(int32_t) * 3u || !g_mouse_ready) return -1;
+        int32_t* state = (int32_t*)arg;
+        state[0] = g_mouse.x;
+        state[1] = g_mouse.y;
+        state[2] = (int32_t)g_mouse.buttons;
+        return 0;
     }
 
     return -1;
