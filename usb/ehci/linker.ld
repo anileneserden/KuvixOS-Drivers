@@ -2,7 +2,7 @@ ENTRY(driver_init)
 
 SECTIONS
 {
-    . = 0x00000000;
+    . = 0x03010000;
 
     .text : {
         *(.text._start)
