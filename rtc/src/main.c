@@ -4,7 +4,7 @@
 #include <stddef.h>
 
 #ifndef RTC_DEBUG_MODE
-#define RTC_DEBUG_MODE 1
+#define RTC_DEBUG_MODE 0
 #endif
 
 typedef struct {
@@ -25,7 +25,7 @@ static inline uint8_t rtc_read_reg(uint8_t reg) {
         }
         return 0;
     }
-    g_kapi->outb(0x70, (uint8_t)(0x80 | reg));
+    g_kapi->outb(0x70, (uint8_t)(reg & 0x7Fu));
     uint8_t val = g_kapi->inb(0x71);
 #if RTC_DEBUG_MODE == 1
     if (g_kapi->printk) {
@@ -46,6 +46,13 @@ static inline int rtc_uip(void) {
     return busy;
 }
 
+static inline int rtc_wait_uip_clear(void) {
+    for (uint32_t i = 0u; i < 100000u; i++) {
+        if (!rtc_uip()) return 1;
+    }
+    return 0;
+}
+
 static inline uint8_t bcd_to_bin(uint8_t v) {
     return (uint8_t)((v & 0x0F) + ((v >> 4) * 10));
 }
@@ -58,10 +65,11 @@ static int rtc_read_datetime_impl(rtc_datetime_t* out) {
         return 0;
     }
 
-    int uip_waited = 0;
-    for (int i = 0; i < 100000; i++) {
-        if (!rtc_uip()) break;
-        uip_waited++;
+    if (!rtc_wait_uip_clear()) {
+        if (g_kapi && g_kapi->printk) {
+            g_kapi->printk("[RTC] UIP clear timeout\n");
+        }
+        return 0;
     }
 
     uint8_t statusB = rtc_read_reg(0x0B);
@@ -70,8 +78,8 @@ static int rtc_read_datetime_impl(rtc_datetime_t* out) {
 
 #if RTC_DEBUG_MODE == 1
     if (g_kapi && g_kapi->printk) {
-        g_kapi->printk("[RTC-DBG] uip_waited=%d StatusB=0x%x binary=%d 24h=%d\n",
-                     uip_waited, (uint32_t)statusB, is_binary, is_24h);
+        g_kapi->printk("[RTC-DBG] StatusB=0x%x binary=%d 24h=%d\n",
+                     (uint32_t)statusB, is_binary, is_24h);
     }
 #endif
 
@@ -79,7 +87,7 @@ static int rtc_read_datetime_impl(rtc_datetime_t* out) {
     uint8_t sec2, min2, hour2, day2, mon2, year2;
 
     for (int tries = 0; tries < 10; tries++) {
-        while (rtc_uip()) { }
+        if (!rtc_wait_uip_clear()) return 0;
 
         sec1  = rtc_read_reg(0x00);
         min1  = rtc_read_reg(0x02);
@@ -88,7 +96,7 @@ static int rtc_read_datetime_impl(rtc_datetime_t* out) {
         mon1  = rtc_read_reg(0x08);
         year1 = rtc_read_reg(0x09);
 
-        while (rtc_uip()) { }
+        if (!rtc_wait_uip_clear()) return 0;
 
         sec2  = rtc_read_reg(0x00);
         min2  = rtc_read_reg(0x02);
