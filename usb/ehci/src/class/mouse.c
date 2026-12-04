@@ -74,7 +74,7 @@ int ehci_mouse_init(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
         .wIndex        = (uint16_t)mouse->if_num,
         .wLength       = 0x0000u
     };
-    (void)ehci_run_control_transfer(kapi, op_base, async_qh, mouse->dev_addr,
+    (void)ehci_run_control_transfer(kapi, op_base, async_qh, 0u, mouse->dev_addr,
                                     64u, &set_idle, 0, 0u, 0u);
 
     usb_setup_pkt_t set_boot = {
@@ -84,7 +84,7 @@ int ehci_mouse_init(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
         .wIndex        = (uint16_t)mouse->if_num,
         .wLength       = 0x0000u
     };
-    int rc_proto = ehci_run_control_transfer(kapi, op_base, async_qh, mouse->dev_addr,
+    int rc_proto = ehci_run_control_transfer(kapi, op_base, async_qh, 0u, mouse->dev_addr,
                                            64u, &set_boot, 0, 0u, 0u);
     if (rc_proto != 0 && kapi->printk) {
         kapi->printk("[EHCI-MOUSE] SET_PROTOCOL rc=%d (devam ediliyor)\n", rc_proto);

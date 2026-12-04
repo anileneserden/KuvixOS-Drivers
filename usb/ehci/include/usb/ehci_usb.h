@@ -22,6 +22,7 @@
 #define EHCI_PORTSC_PED      (1u << 2)
 #define EHCI_PORTSC_PEDC     (1u << 3)
 #define EHCI_PORTSC_RESET    (1u << 8)
+#define EHCI_PORTSC_PO       (1u << 13)
 #define EHCI_PORTSC_W1C_MASK (EHCI_PORTSC_CSC | EHCI_PORTSC_PEDC)
 
 #define EHCI_TERMINATE       (1u << 0)
@@ -64,6 +65,23 @@ typedef struct __attribute__((packed)) {
     uint16_t wIndex;
     uint16_t wLength;
 } usb_setup_pkt_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t dCBWSignature;
+    uint32_t dCBWTag;
+    uint32_t dCBWDataTransferLength;
+    uint8_t  bmCBWFlags;
+    uint8_t  bCBWLUN;
+    uint8_t  bCBWCBLength;
+    uint8_t  CBWCB[16];
+} usb_msc_cbw_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t dCSWSignature;
+    uint32_t dCSWTag;
+    uint32_t dCSWDataResidue;
+    uint8_t  bCSWStatus;
+} usb_msc_csw_t;
 
 typedef struct {
     uint8_t  dev_addr;
@@ -144,6 +162,7 @@ typedef struct {
 } ehci_usb_bulk_req_t;
 
 int ehci_run_control_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
+                              uint32_t port_idx,
                               uint8_t dev_addr, uint16_t max_pkt,
                               const usb_setup_pkt_t* req,
                               void* data_buf, uint16_t data_len, uint8_t is_in);

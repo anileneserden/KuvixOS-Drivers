@@ -25,8 +25,8 @@ int ehci_kbd_init(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
         .wIndex        = (uint16_t)kbd->if_num,
         .wLength       = 0x0000u
     };
-    int rc_idle = ehci_run_control_transfer(kapi, op_base, async_qh, kbd->dev_addr,
-                                          64u, &set_idle, 0, 0u, 0u);
+    int rc_idle = ehci_run_control_transfer(kapi, op_base, async_qh, 0u, kbd->dev_addr,
+                                          mps, &set_idle, 0, 0u, 0u);
 
     /* SET_PROTOCOL: 0 = Boot Protocol */
     usb_setup_pkt_t set_boot = {
@@ -36,8 +36,8 @@ int ehci_kbd_init(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
         .wIndex        = (uint16_t)kbd->if_num,
         .wLength       = 0x0000u
     };
-    int rc_proto = ehci_run_control_transfer(kapi, op_base, async_qh, kbd->dev_addr,
-                                           64u, &set_boot, 0, 0u, 0u);
+    int rc_proto = ehci_run_control_transfer(kapi, op_base, async_qh, 0u, kbd->dev_addr,
+                                           mps, &set_boot, 0, 0u, 0u);
 
 #if KBD_DEBUG_MODE == 1
     if (kapi->printk) {
@@ -56,10 +56,7 @@ int ehci_kbd_poll_once(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
         return -1;
     }
 
-    uint8_t buf[8];
-    for (int i = 0; i < 8; i++) {
-        buf[i] = 0u;
-    }
+    uint8_t buf[8] = {0u};
 
     int rc = ehci_run_bulk_transfer(kapi, op_base, async_qh, kbd->dev_addr,
                                     kbd->ep_in, kbd->max_pkt, 1u,
@@ -70,14 +67,6 @@ int ehci_kbd_poll_once(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
     }
 
     if (rc == 0) {
-        int all_zero_keys = 1;
-        for (int i = 2; i < 8; i++) {
-            if (buf[i] != 0u) {
-                all_zero_keys = 0;
-                break;
-            }
-        }
-
         int changed = 0;
         for (int i = 0; i < 8; i++) {
             if (buf[i] != kbd->prev_report[i]) {
@@ -85,12 +74,8 @@ int ehci_kbd_poll_once(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
                 break;
             }
         }
+
         if (!changed) {
-            if (all_zero_keys) {
-                for (int i = 0; i < 8; i++) {
-                    kbd->prev_report[i] = 0u;
-                }
-            }
             return 1;
         }
 
