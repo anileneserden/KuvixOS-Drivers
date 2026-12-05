@@ -138,13 +138,35 @@ int ehci_mouse_poll_once(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
 
 #if MOUSE_DEBUG_MODE == 1
     if ((dx != 0 || dy != 0 || buf[0] != mouse->prev_buttons) && kapi->printk) {
-        kapi->printk("[EHCI-MOUSE] report=[%x %x %x] x=%d y=%d dx=%d dy=%d btn=%x held=%x\n",
-                     buf[0], buf[1], buf[2],
-                     mouse->x, mouse->y, mouse->last_dx, mouse->last_dy,
+        kapi->printk("[EHCI-MOUSE] raw=[%x %x %x %x] dx=%d dy=%d x=%d y=%d btn=%x held=%x\n",
+                     buf[0], buf[1], buf[2], buf[3],
+                     dx, dy,
+                     mouse->x, mouse->y,
                      (uint32_t)mouse->buttons, (uint32_t)mouse->btn_held);
     }
 #endif
 
+    g_mouse_state = *mouse;
+    g_mouse_ready = 1;
+    return 0;
+}
+
+int ehci_mouse_set_bounds(ehci_hid_mouse_t* mouse, int32_t width, int32_t height) {
+    if (!mouse || width < 2 || height < 2) return -1;
+
+    int32_t new_max_x = width - 1;
+    int32_t new_max_y = height - 1;
+    if (mouse->max_x > 0) {
+        mouse->x = (mouse->x * new_max_x) / mouse->max_x;
+    }
+    if (mouse->max_y > 0) {
+        mouse->y = (mouse->y * new_max_y) / mouse->max_y;
+    }
+
+    mouse->max_x = new_max_x;
+    mouse->max_y = new_max_y;
+    mouse->x = clamp_i32(mouse->x, 0, mouse->max_x);
+    mouse->y = clamp_i32(mouse->y, 0, mouse->max_y);
     g_mouse_state = *mouse;
     g_mouse_ready = 1;
     return 0;

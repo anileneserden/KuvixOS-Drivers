@@ -1178,6 +1178,40 @@ static int ehci_string_equal(const char* left, const char* right) {
 static int my_driver_control(const char* command, void* arg, uint32_t arg_size) {
     if (!command || !arg) return -1;
 
+    if (ehci_string_equal(command, "usb_mouse_set_bounds")) {
+        if (arg_size < sizeof(int32_t) * 2u || !g_mouse_ready) return -1;
+        const int32_t* bounds = (const int32_t*)arg;
+        return ehci_mouse_set_bounds(&g_mouse, bounds[0], bounds[1]);
+    }
+
+    if (ehci_string_equal(command, "getMousePositionX") ||
+        ehci_string_equal(command, "getMousePositionY") ||
+        ehci_string_equal(command, "getMouseButtons") ||
+        ehci_string_equal(command, "usb_mouse_state")) {
+        if (!g_mouse_ready || !g_kapi || !g_async_qh || g_op_base == 0u) return -1;
+        (void)ehci_mouse_poll_once(g_kapi, g_op_base, g_async_qh, &g_mouse);
+
+        if (ehci_string_equal(command, "usb_mouse_state")) {
+            if (arg_size < sizeof(int32_t) * 3u) return -1;
+            int32_t* state = (int32_t*)arg;
+            state[0] = g_mouse.x;
+            state[1] = g_mouse.y;
+            state[2] = (int32_t)g_mouse.buttons;
+            return 0;
+        }
+
+        if (arg_size < sizeof(int32_t)) return -1;
+        int32_t* value = (int32_t*)arg;
+        if (ehci_string_equal(command, "getMousePositionX")) {
+            *value = g_mouse.x;
+        } else if (ehci_string_equal(command, "getMousePositionY")) {
+            *value = g_mouse.y;
+        } else {
+            *value = (int32_t)g_mouse.buttons;
+        }
+        return 0;
+    }
+
     if (ehci_string_equal(command, "usb_find_dev")) {
         if (arg_size < sizeof(ehci_usb_find_req_t)) return -1;
         return ehci_find_usb_device((ehci_usb_find_req_t*)arg);
@@ -1197,15 +1231,6 @@ static int my_driver_control(const char* command, void* arg, uint32_t arg_size) 
         return ehci_run_bulk_transfer(g_kapi, g_op_base, g_async_qh,
                                       req->dev_addr, req->ep_num, req->max_pkt,
                                       req->is_in, req->buf, req->len, req->toggle);
-    }
-
-    if (ehci_string_equal(command, "usb_mouse_state")) {
-        if (arg_size < sizeof(int32_t) * 3u || !g_mouse_ready) return -1;
-        int32_t* state = (int32_t*)arg;
-        state[0] = g_mouse.x;
-        state[1] = g_mouse.y;
-        state[2] = (int32_t)g_mouse.buttons;
-        return 0;
     }
 
     return -1;

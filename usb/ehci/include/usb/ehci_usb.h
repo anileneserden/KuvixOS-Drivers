@@ -183,6 +183,8 @@ int ehci_mouse_init(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
 int ehci_mouse_poll_once(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
                          ehci_hid_mouse_t* mouse);
 
+int ehci_mouse_set_bounds(ehci_hid_mouse_t* mouse, int32_t width, int32_t height);
+
 int ehci_mouse_get_pos(int32_t* out_x, int32_t* out_y, uint8_t* out_buttons);
 
 #endif
