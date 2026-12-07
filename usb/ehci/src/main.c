@@ -855,6 +855,10 @@ static void ehci_enumerate_port(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* as
         if (ehci_kbd_init(kapi, op_base, async_qh, &kbd_dev) == 0) {
             g_kbd = kbd_dev;
             g_kbd_ready = 1;
+            if (kapi->printk) {
+                kapi->printk("[EHCI-KBD] g_kbd_ready=1 (addr=%u ep_in=%u)\n",
+                             (uint32_t)g_kbd.dev_addr, (uint32_t)g_kbd.ep_in);
+            }
         }
     }
 
@@ -1148,6 +1152,26 @@ static int my_driver_read(void* buffer, uint32_t size) {
 
     char ch = kbd_decode_report_char(rep, prev_rep);
 
+    if (ch == 0 && g_held_usage != 0u) {
+        int still_held = 0;
+        for (int idx = 2; idx < 8; idx++) {
+            if (rep[idx] == g_held_usage) {
+                still_held = 1;
+                break;
+            }
+        }
+        if (still_held) {
+            g_repeat_ticks++;
+            if (g_repeat_ticks >= 25u) {
+                g_repeat_ticks = 12u;
+                ch = kbd_usage_to_char(g_held_usage, rep[0]);
+            }
+        } else {
+            g_held_usage = 0u;
+            g_repeat_ticks = 0u;
+        }
+    }
+
     if (ch != 0) {
         if (g_kapi && g_kapi->printk) {
             const char* ts = kbd_get_timestamp();
@@ -1248,6 +1272,12 @@ int driver_init(KernelAPI* kapi, KDF_Operations* ops) {
         ops->read = my_driver_read;
         ops->write = my_driver_write;
         ops->control = my_driver_control;
+        if (kapi && kapi->printk) {
+            kapi->printk("[EHCI-OPS] ops=%p read=%p fn_read=%p\n",
+                         (void*)ops, (void*)ops->read, (void*)my_driver_read);
+        }
+    } else if (kapi && kapi->printk) {
+        kapi->printk("[EHCI-OPS] UYARI: ops NULL geldi!\n");
     }
 
     ehci_scan_pci(kapi);

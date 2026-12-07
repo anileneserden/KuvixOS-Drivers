@@ -8,6 +8,6 @@
     "includeDirs": [
         "include"
     ],
-    "compiler_flags": "-O2 -Wall -Wextra -m32 -ffreestanding -fno-pie -nostdlib",
-    "linker_flags": "-m elf_i386 -nostdlib -T linker.ld"
+    "compiler_flags": "-O2 -Wall -Wextra -m64 -mcmodel=kernel -ffreestanding -fno-pie -fno-stack-protector -mno-red-zone -mno-sse -mno-mmx -mno-sse2 -nostdlib",
+    "linker_flags": "-m elf_x86_64 -nostdlib -T linker.ld"
 }

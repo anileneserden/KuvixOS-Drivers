@@ -1,23 +1,25 @@
+OUTPUT_FORMAT("elf64-x86-64")
 ENTRY(driver_init)
 
 SECTIONS
 {
     . = 0x03010000;
 
-    .text : {
+    .text : ALIGN(16) {
         *(.text._start)
         *(.text*)
     }
 
-    .rodata : {
+    .rodata : ALIGN(16) {
         *(.rodata*)
     }
 
-    .data : {
+    .data : ALIGN(16) {
         *(.data*)
     }
 
-    .bss : {
+    .bss (NOLOAD) : ALIGN(16) {
         *(.bss*)
+        *(COMMON)
     }
 }
