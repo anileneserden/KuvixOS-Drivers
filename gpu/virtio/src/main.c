@@ -364,7 +364,7 @@ static int vgpu_handshake_and_setup_ctrlq(const vgpu_resolved_caps_t* mmio) {
                 (uint8_t)(VIRTIO_DEV_STATUS_ACKNOWLEDGE | VIRTIO_DEV_STATUS_DRIVER));
 
     mmio_write32(c, VGPU_COMMON_DEV_FEATURE_SEL, 0);
-    uint32_t feat0 = mmio_read32(c, VGPU_COMMON_DEV_FEATURE);
+    (void)mmio_read32(c, VGPU_COMMON_DEV_FEATURE);
     mmio_write32(c, VGPU_COMMON_DEV_FEATURE_SEL, 1);
     uint32_t feat1 = mmio_read32(c, VGPU_COMMON_DEV_FEATURE);
 
@@ -433,7 +433,7 @@ static int vgpu_handshake_and_setup_ctrlq(const vgpu_resolved_caps_t* mmio) {
     uint16_t q_en = mmio_read16(c, VGPU_COMMON_QUEUE_ENABLE);
     mmio_write8(c, VGPU_COMMON_DEV_STATUS, (uint8_t)(cur_st | VIRTIO_DEV_STATUS_DRIVER_OK));
     uint8_t final_st = mmio_read8(c, VGPU_COMMON_DEV_STATUS);
-    uint32_t post_cmd = g_kapi->pci_read32(g_vgpu_dev.bus, g_vgpu_dev.slot, g_vgpu_dev.func, PCI_REG_CMD_STATUS);
+    (void)g_kapi->pci_read32(g_vgpu_dev.bus, g_vgpu_dev.slot, g_vgpu_dev.func, PCI_REG_CMD_STATUS);
 
     g_ctrlq.queue_index   = 0;
     g_ctrlq.q_size        = qsz;
@@ -446,8 +446,6 @@ static int vgpu_handshake_and_setup_ctrlq(const vgpu_resolved_caps_t* mmio) {
     g_ctrlq.ready         = 1;
 
     uint32_t rb_desc_lo = mmio_read32(c, VGPU_COMMON_QUEUE_DESC_LO);
-    uint32_t gpu_events = (mmio->device.valid && mmio->device.mmio_addr)
-        ? mmio_read32(mmio->device.mmio_addr, 0) : 0xFFFFFFFFU;
     uint32_t gpu_scanouts = (mmio->device.valid && mmio->device.mmio_addr)
         ? mmio_read32(mmio->device.mmio_addr, 4) : 0xFFFFFFFFU;
 
@@ -502,6 +500,11 @@ static void vgpu_notify_queue(const vgpu_resolved_caps_t* mmio, vgpu_virtqueue_t
     }
     mmio_write16(mmio->notify.mmio_addr, (uint32_t)q_notify_off, vq->queue_index);
 }
+
+static int vgpu_setup_scanout_and_test_pattern(const vgpu_resolved_caps_t* mmio,
+                                               vgpu_virtqueue_t* vq,
+                                               uint32_t width,
+                                               uint32_t height);
 
 static int vgpu_get_display_info(const vgpu_resolved_caps_t* mmio, vgpu_virtqueue_t* vq) {
     if (!vq || !vq->ready || vq->q_size < 2 || !g_kapi || !g_kapi->dma_alloc) {
@@ -595,7 +598,245 @@ static int vgpu_get_display_info(const vgpu_resolved_caps_t* mmio, vgpu_virtqueu
         }
     }
 
-    return (resp->hdr.type == VIRTIO_GPU_RESP_OK_DISPLAY_INFO) ? 1 : 0;
+    if (resp->hdr.type == VIRTIO_GPU_RESP_OK_DISPLAY_INFO) {
+        uint32_t w = 0, h = 0;
+        for (uint32_t i = 0; i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
+            if (resp->pmodes[i].enabled && resp->pmodes[i].r.width > 0 && resp->pmodes[i].r.height > 0) {
+                w = resp->pmodes[i].r.width;
+                h = resp->pmodes[i].r.height;
+                break;
+            }
+        }
+        if (w > 0 && h > 0) {
+            vgpu_setup_scanout_and_test_pattern(mmio, vq, w, h);
+        }
+        return 1;
+    }
+
+    return 0;
+}
+
+#define VIRTIO_GPU_CMD_RESOURCE_CREATE_2D     0x0101U
+#define VIRTIO_GPU_CMD_SET_SCANOUT            0x0103U
+#define VIRTIO_GPU_CMD_RESOURCE_FLUSH         0x0104U
+#define VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D    0x0105U
+#define VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING 0x0106U
+
+#define VIRTIO_GPU_RESP_OK_NODATA             0x1100U
+#define VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM      1U
+
+typedef struct {
+    virtio_gpu_ctrl_hdr_t hdr;
+    uint32_t resource_id;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+} __attribute__((packed)) virtio_gpu_resource_create_2d_t;
+
+typedef struct {
+    uint64_t addr;
+    uint32_t len;
+    uint32_t padding;
+} __attribute__((packed)) virtio_gpu_mem_entry_t;
+
+typedef struct {
+    virtio_gpu_ctrl_hdr_t hdr;
+    uint32_t resource_id;
+    uint32_t num_entries;
+} __attribute__((packed)) virtio_gpu_resource_attach_backing_t;
+
+typedef struct {
+    virtio_gpu_ctrl_hdr_t hdr;
+    virtio_gpu_rect_t r;
+    uint32_t scanout_id;
+    uint32_t resource_id;
+} __attribute__((packed)) virtio_gpu_set_scanout_t;
+
+typedef struct {
+    virtio_gpu_ctrl_hdr_t hdr;
+    virtio_gpu_rect_t r;
+    uint64_t offset;
+    uint32_t resource_id;
+    uint32_t padding;
+} __attribute__((packed)) virtio_gpu_transfer_to_host_2d_t;
+
+typedef struct {
+    virtio_gpu_ctrl_hdr_t hdr;
+    virtio_gpu_rect_t r;
+    uint32_t resource_id;
+    uint32_t padding;
+} __attribute__((packed)) virtio_gpu_resource_flush_t;
+
+static int vgpu_submit_cmd_resp(const vgpu_resolved_caps_t* mmio,
+                                vgpu_virtqueue_t* vq,
+                                const void* req_buf, uint32_t req_len,
+                                void* resp_buf, uint32_t resp_len,
+                                const char* tag) {
+    if (!vq || !vq->ready || vq->q_size < 2 || !req_buf || !resp_buf) return 0;
+
+    uint16_t d0 = (uint16_t)(vq->avail_idx % vq->q_size);
+    uint16_t d1 = (uint16_t)((d0 + 1U) % vq->q_size);
+
+    vq->desc[d0].addr  = (uint64_t)(const void*)req_buf;
+    vq->desc[d0].len   = req_len;
+    vq->desc[d0].flags = VIRTQ_DESC_F_NEXT;
+    vq->desc[d0].next  = d1;
+
+    vq->desc[d1].addr  = (uint64_t)(void*)resp_buf;
+    vq->desc[d1].len   = resp_len;
+    vq->desc[d1].flags = VIRTQ_DESC_F_WRITE;
+    vq->desc[d1].next  = 0;
+
+    uint16_t cur_avail_idx = *(volatile uint16_t*)&vq->avail->idx;
+    uint16_t avail_slot = (uint16_t)(cur_avail_idx % vq->q_size);
+    vq->avail->ring[avail_slot] = d0;
+    __sync_synchronize();
+    *(volatile uint16_t*)&vq->avail->idx = (uint16_t)(cur_avail_idx + 1U);
+    vq->avail_idx = (uint16_t)(vq->avail_idx + 2U);
+
+    __sync_synchronize();
+    vgpu_notify_queue(mmio, vq);
+    __sync_synchronize();
+
+    uint32_t spins = 0;
+    while (*(volatile uint16_t*)&vq->used->idx == vq->last_used_idx) {
+        __sync_synchronize();
+        if (++spins > 50000000U) {
+            if (g_kapi && g_kapi->printk) {
+                g_kapi->printk("[virtio-gpu] UYARI: %s zaman asimi (used=%u)\n",
+                             tag ? tag : "cmd", (uint32_t)*(volatile uint16_t*)&vq->used->idx);
+            }
+            return 0;
+        }
+    }
+
+    __sync_synchronize();
+    vq->last_used_idx = (uint16_t)(vq->last_used_idx + 1U);
+
+    uint32_t rtype = *(volatile uint32_t*)resp_buf;
+    if (g_kapi && g_kapi->printk) {
+        g_kapi->printk("[virtio-gpu] %s resp=0x%x (spins=%u)\n",
+                     tag ? tag : "cmd", rtype, spins);
+    }
+    return 1;
+}
+
+static int vgpu_setup_scanout_and_test_pattern(const vgpu_resolved_caps_t* mmio,
+                                               vgpu_virtqueue_t* vq,
+                                               uint32_t width,
+                                               uint32_t height) {
+    if (width == 0 || height == 0 || !g_kapi || !g_kapi->dma_alloc) return 0;
+
+    const uint32_t res_id = 1U;
+    uint32_t fb_bytes = width * height * 4U;
+
+    uint8_t* fb_buf = (uint8_t*)g_kapi->dma_alloc(fb_bytes, 4096);
+    virtio_gpu_ctrl_hdr_t* resp =
+        (virtio_gpu_ctrl_hdr_t*)g_kapi->dma_alloc(64U, 4096);
+    if (!fb_buf || !resp) {
+        if (g_kapi && g_kapi->printk) {
+            g_kapi->printk("[virtio-gpu] HATA: 2D framebuffer veya resp ayrilamadi (%u byte)\n", fb_bytes);
+        }
+        return 0;
+    }
+
+    /* 1) RESOURCE_CREATE_2D */
+    virtio_gpu_resource_create_2d_t* c2d =
+        (virtio_gpu_resource_create_2d_t*)g_kapi->dma_alloc((uint32_t)sizeof(*c2d), 4096);
+    if (!c2d) return 0;
+    for (uint32_t i = 0; i < (uint32_t)sizeof(*c2d); i++) ((uint8_t*)c2d)[i] = 0;
+    c2d->hdr.type    = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D;
+    c2d->resource_id = res_id;
+    c2d->format      = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
+    c2d->width       = width;
+    c2d->height      = height;
+
+    for (uint32_t i = 0; i < 64U; i++) ((uint8_t*)resp)[i] = 0;
+    vgpu_submit_cmd_resp(mmio, vq, c2d, (uint32_t)sizeof(*c2d), resp, (uint32_t)sizeof(*resp), "CREATE_2D");
+    if (resp->type != VIRTIO_GPU_RESP_OK_NODATA) return 0;
+
+    /* 2) RESOURCE_ATTACH_BACKING */
+    uint32_t attach_total = (uint32_t)sizeof(virtio_gpu_resource_attach_backing_t) +
+                            (uint32_t)sizeof(virtio_gpu_mem_entry_t);
+    uint8_t* attach_buf = (uint8_t*)g_kapi->dma_alloc(attach_total, 4096);
+    if (!attach_buf) return 0;
+    for (uint32_t i = 0; i < attach_total; i++) attach_buf[i] = 0;
+
+    virtio_gpu_resource_attach_backing_t* att = (virtio_gpu_resource_attach_backing_t*)attach_buf;
+    virtio_gpu_mem_entry_t* ent = (virtio_gpu_mem_entry_t*)(attach_buf + sizeof(*att));
+    att->hdr.type    = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
+    att->resource_id = res_id;
+    att->num_entries = 1U;
+    ent->addr        = (uint64_t)(void*)fb_buf;
+    ent->len         = fb_bytes;
+
+    for (uint32_t i = 0; i < 64U; i++) ((uint8_t*)resp)[i] = 0;
+    vgpu_submit_cmd_resp(mmio, vq, attach_buf, attach_total, resp, (uint32_t)sizeof(*resp), "ATTACH_BACKING");
+    if (resp->type != VIRTIO_GPU_RESP_OK_NODATA) return 0;
+
+    /* Basit test deseni: koyu zemin + ortada renkli blok (B, G, R, X) */
+    uint32_t* px32 = (uint32_t*)fb_buf;
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t x = 0; x < width; x++) {
+            uint32_t col = 0x00182030U;
+            if (x >= width / 4U && x < (width * 3U) / 4U &&
+                y >= height / 4U && y < (height * 3U) / 4U) {
+                col = 0x0020A0FFU;
+            }
+            px32[y * width + x] = col;
+        }
+    }
+    __sync_synchronize();
+
+    /* 3) SET_SCANOUT */
+    virtio_gpu_set_scanout_t* scan =
+        (virtio_gpu_set_scanout_t*)g_kapi->dma_alloc((uint32_t)sizeof(*scan), 4096);
+    if (!scan) return 0;
+    for (uint32_t i = 0; i < (uint32_t)sizeof(*scan); i++) ((uint8_t*)scan)[i] = 0;
+    scan->hdr.type    = VIRTIO_GPU_CMD_SET_SCANOUT;
+    scan->r.x         = 0;
+    scan->r.y         = 0;
+    scan->r.width     = width;
+    scan->r.height    = height;
+    scan->scanout_id  = 0;
+    scan->resource_id = res_id;
+
+    for (uint32_t i = 0; i < 64U; i++) ((uint8_t*)resp)[i] = 0;
+    vgpu_submit_cmd_resp(mmio, vq, scan, (uint32_t)sizeof(*scan), resp, (uint32_t)sizeof(*resp), "SET_SCANOUT");
+    if (resp->type != VIRTIO_GPU_RESP_OK_NODATA) return 0;
+
+    /* 4) TRANSFER_TO_HOST_2D */
+    virtio_gpu_transfer_to_host_2d_t* xfer =
+        (virtio_gpu_transfer_to_host_2d_t*)g_kapi->dma_alloc((uint32_t)sizeof(*xfer), 4096);
+    if (!xfer) return 0;
+    for (uint32_t i = 0; i < (uint32_t)sizeof(*xfer); i++) ((uint8_t*)xfer)[i] = 0;
+    xfer->hdr.type    = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+    xfer->r.x         = 0;
+    xfer->r.y         = 0;
+    xfer->r.width     = width;
+    xfer->r.height    = height;
+    xfer->offset      = 0;
+    xfer->resource_id = res_id;
+
+    for (uint32_t i = 0; i < 64U; i++) ((uint8_t*)resp)[i] = 0;
+    vgpu_submit_cmd_resp(mmio, vq, xfer, (uint32_t)sizeof(*xfer), resp, (uint32_t)sizeof(*resp), "TRANSFER_2D");
+    if (resp->type != VIRTIO_GPU_RESP_OK_NODATA) return 0;
+
+    /* 5) RESOURCE_FLUSH */
+    virtio_gpu_resource_flush_t* fl =
+        (virtio_gpu_resource_flush_t*)g_kapi->dma_alloc((uint32_t)sizeof(*fl), 4096);
+    if (!fl) return 0;
+    for (uint32_t i = 0; i < (uint32_t)sizeof(*fl); i++) ((uint8_t*)fl)[i] = 0;
+    fl->hdr.type    = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
+    fl->r.x         = 0;
+    fl->r.y         = 0;
+    fl->r.width     = width;
+    fl->r.height    = height;
+    fl->resource_id = res_id;
+
+    for (uint32_t i = 0; i < 64U; i++) ((uint8_t*)resp)[i] = 0;
+    vgpu_submit_cmd_resp(mmio, vq, fl, (uint32_t)sizeof(*fl), resp, (uint32_t)sizeof(*resp), "FLUSH");
+    return (resp->type == VIRTIO_GPU_RESP_OK_NODATA) ? 1 : 0;
 }
 
 static int virtio_gpu_read(void* buffer, uint32_t size) {
