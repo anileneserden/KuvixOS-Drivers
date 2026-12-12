@@ -1,0 +1,14 @@
+{
+    "name": "virtio",
+    "output_file": "virtio-gpu",
+    "type": "driver",
+    "sub_type": "kdf",
+    "version": "1.0.0",
+    "author": "Anıl Enes Erden",
+    "includeDirs": [
+        "include",
+        "/home/anil/.kuvix/sdk/include"
+    ],
+    "compiler_flags": "-O2 -Wall -Wextra -m64 -mno-red-zone -ffreestanding -fPIC -mno-sse -mno-sse2 -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-mmx -mno-80387 -msoft-float -fno-stack-protector -nostdlib",
+    "linker_flags": "-m elf_x86_64 -shared -nostdlib"
+}
