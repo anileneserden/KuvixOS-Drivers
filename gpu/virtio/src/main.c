@@ -38,14 +38,14 @@
 #define VGPU_COMMON_DEV_STATUS         0x14U
 #define VGPU_COMMON_QUEUE_SELECT       0x16U
 #define VGPU_COMMON_QUEUE_SIZE         0x18U
+#define VGPU_COMMON_QUEUE_NOTIFY_OFF   0x1EU
+#define VGPU_COMMON_QUEUE_DESC_LO      0x20U
+#define VGPU_COMMON_QUEUE_DESC_HI      0x24U
+#define VGPU_COMMON_QUEUE_AVAIL_LO     0x28U
+#define VGPU_COMMON_QUEUE_AVAIL_HI     0x2CU
+#define VGPU_COMMON_QUEUE_USED_LO      0x30U
+#define VGPU_COMMON_QUEUE_USED_HI      0x34U
 #define VGPU_COMMON_QUEUE_ENABLE       0x1CU
-#define VGPU_COMMON_QUEUE_NOTIFY_OFF   0x20U
-#define VGPU_COMMON_QUEUE_DESC_LO      0x28U
-#define VGPU_COMMON_QUEUE_DESC_HI      0x2CU
-#define VGPU_COMMON_QUEUE_AVAIL_LO     0x30U
-#define VGPU_COMMON_QUEUE_AVAIL_HI     0x34U
-#define VGPU_COMMON_QUEUE_USED_LO      0x38U
-#define VGPU_COMMON_QUEUE_USED_HI      0x3CU
 
 #define VIRTQ_DESC_F_NEXT     1U
 #define VIRTQ_DESC_F_WRITE    2U
@@ -368,10 +368,12 @@ static int vgpu_handshake_and_setup_ctrlq(const vgpu_resolved_caps_t* mmio) {
     mmio_write32(c, VGPU_COMMON_DEV_FEATURE_SEL, 1);
     uint32_t feat1 = mmio_read32(c, VGPU_COMMON_DEV_FEATURE);
 
+    #define VIRTIO_F_VERSION_1_BIT1 (1U << 0)
+
     mmio_write32(c, VGPU_COMMON_DRV_FEATURE_SEL, 0);
     mmio_write32(c, VGPU_COMMON_DRV_FEATURE, 0);
     mmio_write32(c, VGPU_COMMON_DRV_FEATURE_SEL, 1);
-    mmio_write32(c, VGPU_COMMON_DRV_FEATURE, 0);
+    mmio_write32(c, VGPU_COMMON_DRV_FEATURE, (feat1 & VIRTIO_F_VERSION_1_BIT1));
 
     uint8_t st = (uint8_t)(VIRTIO_DEV_STATUS_ACKNOWLEDGE |
                            VIRTIO_DEV_STATUS_DRIVER |
@@ -428,7 +430,10 @@ static int vgpu_handshake_and_setup_ctrlq(const vgpu_resolved_caps_t* mmio) {
     mmio_write32(c, VGPU_COMMON_QUEUE_USED_HI,  (uint32_t)(pa_used >> 32));
 
     mmio_write16(c, VGPU_COMMON_QUEUE_ENABLE, 1);
+    uint16_t q_en = mmio_read16(c, VGPU_COMMON_QUEUE_ENABLE);
     mmio_write8(c, VGPU_COMMON_DEV_STATUS, (uint8_t)(cur_st | VIRTIO_DEV_STATUS_DRIVER_OK));
+    uint8_t final_st = mmio_read8(c, VGPU_COMMON_DEV_STATUS);
+    uint32_t post_cmd = g_kapi->pci_read32(g_vgpu_dev.bus, g_vgpu_dev.slot, g_vgpu_dev.func, PCI_REG_CMD_STATUS);
 
     g_ctrlq.queue_index   = 0;
     g_ctrlq.q_size        = qsz;
@@ -440,12 +445,157 @@ static int vgpu_handshake_and_setup_ctrlq(const vgpu_resolved_caps_t* mmio) {
     g_ctrlq.avail_idx     = 0;
     g_ctrlq.ready         = 1;
 
+    uint32_t rb_desc_lo = mmio_read32(c, VGPU_COMMON_QUEUE_DESC_LO);
+    uint32_t gpu_events = (mmio->device.valid && mmio->device.mmio_addr)
+        ? mmio_read32(mmio->device.mmio_addr, 0) : 0xFFFFFFFFU;
+    uint32_t gpu_scanouts = (mmio->device.valid && mmio->device.mmio_addr)
+        ? mmio_read32(mmio->device.mmio_addr, 4) : 0xFFFFFFFFU;
+
+    uint32_t rb_avail_lo = mmio_read32(c, VGPU_COMMON_QUEUE_AVAIL_LO);
+    uint32_t rb_used_lo  = mmio_read32(c, VGPU_COMMON_QUEUE_USED_LO);
+
     if (g_kapi && g_kapi->printk) {
-        g_kapi->printk("[virtio-gpu] controlq hazir: feat0=0x%x feat1=0x%x qsz=%u noff=%u desc=%p\n",
-                     feat0, feat1, qsz, noff, (void*)desc);
+        g_kapi->printk("[virtio-gpu] controlq hazir: qsz=%u q_en=%u st=0x%x desc=0x%x av=0x%x us=0x%x used_ptr=%p scanouts=%u\n",
+                     qsz, (uint32_t)q_en, (uint32_t)final_st, rb_desc_lo, rb_avail_lo, rb_used_lo, (void*)used, gpu_scanouts);
     }
 
     return 1;
+}
+
+#define VIRTIO_GPU_CMD_GET_DISPLAY_INFO   0x0100U
+#define VIRTIO_GPU_RESP_OK_DISPLAY_INFO   0x1101U
+#define VIRTIO_GPU_MAX_SCANOUTS           16U
+
+typedef struct {
+    uint32_t type;
+    uint32_t flags;
+    uint64_t fence_id;
+    uint32_t ctx_id;
+    uint32_t padding;
+} __attribute__((packed)) virtio_gpu_ctrl_hdr_t;
+
+typedef struct {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+} __attribute__((packed)) virtio_gpu_rect_t;
+
+typedef struct {
+    virtio_gpu_rect_t r;
+    uint32_t enabled;
+    uint32_t flags;
+} __attribute__((packed)) virtio_gpu_display_one_t;
+
+typedef struct {
+    virtio_gpu_ctrl_hdr_t hdr;
+    virtio_gpu_display_one_t pmodes[VIRTIO_GPU_MAX_SCANOUTS];
+} __attribute__((packed)) virtio_gpu_resp_display_info_t;
+
+static void vgpu_notify_queue(const vgpu_resolved_caps_t* mmio, vgpu_virtqueue_t* vq) {
+    if (!mmio || !mmio->notify.valid || mmio->notify.mmio_addr == 0 || !vq) return;
+    uint64_t q_notify_off = (uint64_t)vq->notify_off * (uint64_t)mmio->notify_off_multiplier;
+    uint64_t target = mmio->notify.mmio_addr + q_notify_off;
+    if (g_kapi && g_kapi->printk) {
+        g_kapi->printk("[virtio-gpu] notify -> addr=0x%x q=%u\n",
+                     (uint32_t)target, (uint32_t)vq->queue_index);
+    }
+    mmio_write16(mmio->notify.mmio_addr, (uint32_t)q_notify_off, vq->queue_index);
+}
+
+static int vgpu_get_display_info(const vgpu_resolved_caps_t* mmio, vgpu_virtqueue_t* vq) {
+    if (!vq || !vq->ready || vq->q_size < 2 || !g_kapi || !g_kapi->dma_alloc) {
+        if (g_kapi && g_kapi->printk) {
+            g_kapi->printk("[virtio-gpu] HATA: get_display_info icin controlq hazir degil\n");
+        }
+        return 0;
+    }
+
+    virtio_gpu_ctrl_hdr_t* cmd =
+        (virtio_gpu_ctrl_hdr_t*)g_kapi->dma_alloc((uint32_t)sizeof(*cmd), 4096);
+    virtio_gpu_resp_display_info_t* resp =
+        (virtio_gpu_resp_display_info_t*)g_kapi->dma_alloc((uint32_t)sizeof(*resp), 4096);
+
+    if (!cmd || !resp) {
+        if (g_kapi && g_kapi->printk) {
+            g_kapi->printk("[virtio-gpu] HATA: display_info DMA buffer ayrilamadi\n");
+        }
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < (uint32_t)sizeof(*cmd); i++)  ((uint8_t*)cmd)[i] = 0;
+    for (uint32_t i = 0; i < (uint32_t)sizeof(*resp); i++) ((uint8_t*)resp)[i] = 0;
+
+    cmd->type = VIRTIO_GPU_CMD_GET_DISPLAY_INFO;
+
+    uint16_t d0 = (uint16_t)(vq->avail_idx % vq->q_size);
+    uint16_t d1 = (uint16_t)((d0 + 1U) % vq->q_size);
+
+    vq->desc[d0].addr  = (uint64_t)(const void*)cmd;
+    vq->desc[d0].len   = (uint32_t)sizeof(*cmd);
+    vq->desc[d0].flags = VIRTQ_DESC_F_NEXT;
+    vq->desc[d0].next  = d1;
+
+    vq->desc[d1].addr  = (uint64_t)(const void*)resp;
+    vq->desc[d1].len   = (uint32_t)sizeof(*resp);
+    vq->desc[d1].flags = VIRTQ_DESC_F_WRITE;
+    vq->desc[d1].next  = 0;
+
+    __asm__ __volatile__("" ::: "memory");
+
+    uint16_t cur_avail_idx = *(volatile uint16_t*)&vq->avail->idx;
+    uint16_t avail_slot = (uint16_t)(cur_avail_idx % vq->q_size);
+    vq->avail->ring[avail_slot] = d0;
+    __sync_synchronize();
+    *(volatile uint16_t*)&vq->avail->idx = (uint16_t)(cur_avail_idx + 1U);
+    vq->avail_idx = (uint16_t)(cur_avail_idx + 1U);
+
+    __sync_synchronize();
+    vgpu_notify_queue(mmio, vq);
+    __sync_synchronize();
+
+    uint32_t spins = 0;
+    while (*(volatile uint16_t*)&vq->used->idx == vq->last_used_idx) {
+        __sync_synchronize();
+        if (++spins > 50000000U) {
+            uint8_t isr_val = (mmio && mmio->isr.valid && mmio->isr.mmio_addr)
+                ? mmio_read8(mmio->isr.mmio_addr, 0)
+                : 0xFFU;
+            uint32_t resp_t = *(volatile uint32_t*)&resp->hdr.type;
+            if (g_kapi && g_kapi->printk) {
+                g_kapi->printk("[virtio-gpu] UYARI: GET_DISPLAY_INFO zaman asimi "
+                             "(used=%u avail=%u cmd_t=0x%x resp_t=0x%x a0=0x%x a1=0x%x f0=%u f1=%u isr=0x%x)\n",
+                             (uint32_t)*(volatile uint16_t*)&vq->used->idx,
+                             (uint32_t)*(volatile uint16_t*)&vq->avail->idx,
+                             cmd->type,
+                             resp_t,
+                             (uint32_t)vq->desc[d0].addr,
+                             (uint32_t)vq->desc[d1].addr,
+                             (uint32_t)vq->desc[d0].flags,
+                             (uint32_t)vq->desc[d1].flags,
+                             (uint32_t)isr_val);
+            }
+            return 0;
+        }
+    }
+
+    __asm__ __volatile__("" ::: "memory");
+    vq->last_used_idx = (uint16_t)(vq->last_used_idx + 1U);
+
+    if (g_kapi && g_kapi->printk) {
+        g_kapi->printk("[virtio-gpu] DISPLAY_INFO resp.type=0x%x (spins=%u)\n",
+                     resp->hdr.type, spins);
+        for (uint32_t i = 0; i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
+            if (resp->pmodes[i].enabled) {
+                g_kapi->printk("[virtio-gpu] scanout[%u]: %ux%u (+%u,+%u) enabled=%u\n",
+                             i, resp->pmodes[i].r.width, resp->pmodes[i].r.height,
+                             resp->pmodes[i].r.x, resp->pmodes[i].r.y,
+                             resp->pmodes[i].enabled);
+            }
+        }
+    }
+
+    return (resp->hdr.type == VIRTIO_GPU_RESP_OK_DISPLAY_INFO) ? 1 : 0;
 }
 
 static int virtio_gpu_read(void* buffer, uint32_t size) {
@@ -482,8 +632,11 @@ int driver_init(KernelAPI* kapi, KDF_Operations* ops) {
     g_kapi = kapi;
 
     if (g_kapi && g_kapi->printk) {
-        g_kapi->printk("[KDF] virtio-gpu surucusu baslatiliyor... kapi=%p ops=%p\n",
-                     (void*)kapi, (void*)ops);
+        g_kapi->printk("[KDF] virtio-gpu surucusu baslatiliyor... kapi=%p ops=%p dma=%p pci_r=%p pci_w=%p\n",
+                     (void*)kapi, (void*)ops,
+                     (void*)kapi->dma_alloc,
+                     (void*)kapi->pci_read32,
+                     (void*)kapi->pci_write32);
     }
 
     if (pci_find_virtio_gpu(&g_vgpu_dev)) {
@@ -509,6 +662,9 @@ int driver_init(KernelAPI* kapi, KDF_Operations* ops) {
         }
 
         vgpu_handshake_and_setup_ctrlq(&g_vgpu_mmio);
+        if (g_ctrlq.ready) {
+            vgpu_get_display_info(&g_vgpu_mmio, &g_ctrlq);
+        }
     } else if (g_kapi && g_kapi->printk) {
         g_kapi->printk("[virtio-gpu] UYARI: virtio-gpu-pci cihazi bulunamadi!\n");
     }
