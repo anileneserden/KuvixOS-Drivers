@@ -386,62 +386,91 @@ int ehci_run_bulk_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_q
         dma_buf[i] = is_in ? 0u : ((const uint8_t*)buf)[i];
     }
 
-    uint8_t dt   = toggle ? (*toggle & 1u) : 0u;
-    uint32_t pid = is_in ? EHCI_QTD_PID_IN : EHCI_QTD_PID_OUT;
+    uint32_t buf_addr = (uint32_t)(uint64_t)dma_buf;
+    uint8_t  dt       = toggle ? (*toggle & 1u) : 0u;
+    uint32_t pid      = is_in ? EHCI_QTD_PID_IN : EHCI_QTD_PID_OUT;
 
     qtd->next_qtd     = EHCI_TERMINATE;
     qtd->alt_next_qtd = EHCI_TERMINATE;
     qtd->token        = ehci_make_qtd_token(len, pid, dt, 1u);
-    qtd->buf_ptr[0]   = (uint32_t)dma_buf;
-    for (int i = 1; i < 5; i++) qtd->buf_ptr[i] = 0u;
+    qtd->buf_ptr[0]   = buf_addr;
+    if (kapi->printk && !is_in && len == 31u) {
+        kapi->printk("[EHCI-CBW-PTR] buf_arg=%x dma_buf=%x bptr0=%x\n",
+                     (uint32_t)(uint64_t)buf, buf_addr, qtd->buf_ptr[0]);
+    }
+    qtd->buf_ptr[1]   = (buf_addr & ~0xFFFu) + 0x1000u;
+    qtd->buf_ptr[2]   = (buf_addr & ~0xFFFu) + 0x2000u;
+    qtd->buf_ptr[3]   = (buf_addr & ~0xFFFu) + 0x3000u;
+    qtd->buf_ptr[4]   = (buf_addr & ~0xFFFu) + 0x4000u;
 
     uint32_t portsc0 = *(volatile uint32_t*)(op_base + 0x44u);
     uint32_t line_st = (portsc0 >> 10) & 0x3u;
     uint8_t dev_speed = (line_st == 1u) ? 1u : ((portsc0 & (1u << 9)) ? 2u : 0u);
     uint32_t eps_field  = ((uint32_t)(dev_speed & 0x3u)) << 12;
-    uint32_t mult_field = (dev_speed == 2u) ? (1u << 30) : 0u;
     uint32_t split_caps = (dev_speed == 1u) ? (0x1Cu << 8) : 0u;
 
-    uint32_t async_link = ((uint32_t)async_qh & ~0x1Fu) | EHCI_TYP_QH;
-    uint32_t ep_link    = ((uint32_t)ep_qh & ~0x1Fu) | EHCI_TYP_QH;
+    uint32_t async_link = ((uint32_t)(uint64_t)async_qh & ~0x1Fu) | EHCI_TYP_QH;
+    uint32_t ep_link    = ((uint32_t)(uint64_t)ep_qh & ~0x1Fu) | EHCI_TYP_QH;
 
-    ep_qh->horiz_link   = ep_link;
+    uint32_t saved_async_link = async_qh->horiz_link;
+
+    ep_qh->horiz_link   = saved_async_link;
     ep_qh->ep_char      = ((uint32_t)(dev_addr & 0x7Fu))
                         | (((uint32_t)(ep_num & 0x0Fu)) << 8)
                         | eps_field
                         | (((uint32_t)max_pkt & 0x7FFu) << 16)
-                        | EHCI_QH_EP_CHAR_DTC
-                        | EHCI_QH_EP_CHAR_H;
-    ep_qh->ep_caps      = mult_field | split_caps;
+                        | EHCI_QH_EP_CHAR_DTC;
+    ep_qh->ep_caps      = split_caps;
     ep_qh->cur_qtd      = 0u;
-    ep_qh->next_qtd     = (uint32_t)qtd;
+    ep_qh->next_qtd     = (uint32_t)(uint64_t)qtd;
     ep_qh->alt_next_qtd = EHCI_TERMINATE;
     ep_qh->token        = 0u;
     for (int i = 0; i < 5; i++) ep_qh->buf_ptr[i] = 0u;
 
+    __asm__ __volatile__("" : : : "memory");
+
     volatile uint32_t* usbcmd_reg     = (volatile uint32_t*)(op_base + 0x00u);
+    volatile uint32_t* usbsts_reg     = (volatile uint32_t*)(op_base + 0x04u);
     volatile uint32_t* async_addr_reg = (volatile uint32_t*)(op_base + 0x18u);
 
-    *async_addr_reg = (uint32_t)ep_qh;
-    *usbcmd_reg    |= EHCI_USBCMD_ASYNC_EN;
+    *usbcmd_reg         &= ~EHCI_USBCMD_ASYNC_EN;
+    __asm__ __volatile__("" : : : "memory");
+    *async_addr_reg      = async_link;
+    async_qh->horiz_link = ep_link;
+    ep_qh->horiz_link   = async_link;
+    __asm__ __volatile__("" : : : "memory");
+    *usbcmd_reg         |= EHCI_USBCMD_ASYNC_EN;
 
-    uint32_t timeout = use_kbd_dma ? 250000u : 1000000u;
-    while ((qtd->token & EHCI_QTD_STATUS_ACTIVE) &&
-           !(qtd->token & EHCI_QTD_STATUS_HALTED) &&
+    uint32_t timeout = use_kbd_dma ? 16384u : 1000000u;
+    volatile uint32_t* qtd_tok_reg = (volatile uint32_t*)&qtd->token;
+    while ((*qtd_tok_reg & EHCI_QTD_STATUS_ACTIVE) &&
+           !(*qtd_tok_reg & EHCI_QTD_STATUS_HALTED) &&
            timeout > 0u) {
+        __asm__ __volatile__("" : : : "memory");
         timeout--;
     }
 
-    uint32_t final_tok = qtd->token;
+    uint32_t final_tok  = *qtd_tok_reg;
+    uint32_t final_qtok = *(volatile uint32_t*)&ep_qh->token;
+    uint32_t final_cur  = *(volatile uint32_t*)&ep_qh->cur_qtd;
 
-    if (final_tok & EHCI_QTD_STATUS_ACTIVE) {
-        qtd->token &= ~EHCI_QTD_STATUS_ACTIVE;
+    if (*qtd_tok_reg & EHCI_QTD_STATUS_ACTIVE) {
+        *qtd_tok_reg &= ~EHCI_QTD_STATUS_ACTIVE;
     }
+
+    if (!use_kbd_dma && !use_mouse_dma) {
+        async_qh->horiz_link = saved_async_link;
+        __asm__ __volatile__("" : : : "memory");
+    }
+
+    uint32_t iaa_tmo = 0u;
+    (void)usbsts_reg;
+    (void)usbcmd_reg;
+
     ep_qh->cur_qtd  = 0u;
     ep_qh->next_qtd = EHCI_TERMINATE;
     ep_qh->token    = 0u;
-    *async_addr_reg = async_link;
-    qtd->token      = 0u;
+    __asm__ __volatile__("" : : : "memory");
 
     int ok = (!(final_tok & EHCI_QTD_STATUS_HALTED) &&
               !(final_tok & EHCI_QTD_STATUS_ACTIVE)) ? 1 : 0;
@@ -498,6 +527,13 @@ int ehci_run_bulk_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_q
         }
     }
 
+    if (!ok && kapi->printk) {
+        kapi->printk("[EHCI-BULK-ERR] addr=%u ep=%u in=%u len=%u tok=%x qh_tok=%x cur=%x epc=%x bptr0=%x sts=%x iaa=%u tmo=%u\n",
+                     (uint32_t)dev_addr, (uint32_t)ep_num, (uint32_t)is_in,
+                     len, final_tok, final_qtok, final_cur, ep_qh->ep_char,
+                     qtd->buf_ptr[0], *usbsts_reg, iaa_tmo, timeout);
+    }
+
     return ok ? 0 : -1;
 }
 
@@ -521,8 +557,12 @@ static void ehci_test_scsi_storage(KernelAPI* kapi, uint32_t op_base, ehci_qh_t*
     cbw_cap.bCBWCBLength           = 10u;
     cbw_cap.CBWCB[0]               = 0x25u;
 
-    ehci_run_bulk_transfer(kapi, op_base, async_qh, dev_addr, ep_out, mps,
-                           0u, &cbw_cap, sizeof(cbw_cap), &t_out);
+    int rc_cbw = ehci_run_bulk_transfer(kapi, op_base, async_qh, dev_addr, ep_out, mps,
+                                        0u, &cbw_cap, sizeof(cbw_cap), &t_out);
+    if (rc_cbw != 0) {
+        kapi->printk("[EHCI-MSC] READ_CAP CBW basarisiz rc=%d\n", rc_cbw);
+        return;
+    }
 
     uint8_t cap[8];
     for (int i = 0; i < 8; i++) cap[i] = 0u;
@@ -568,41 +608,6 @@ static void ehci_test_scsi_storage(KernelAPI* kapi, uint32_t op_base, ehci_qh_t*
     kapi->printk("[EHCI-MSC] READ10(LBA=0) status=%u sec0[0..7]: %x %x %x %x %x %x %x %x\n",
                  (uint32_t)csw_rd.bCSWStatus,
                  sec0[0], sec0[1], sec0[2], sec0[3], sec0[4], sec0[5], sec0[6], sec0[7]);
-}
-
-static void ehci_test_scsi_inquiry(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
-                                  uint8_t dev_addr, uint8_t ep_in, uint8_t ep_out, uint16_t mps) {
-    uint8_t t_out = 0u;
-    uint8_t t_in  = 0u;
-
-    usb_msc_cbw_t cbw;
-    for (uint32_t i = 0; i < sizeof(cbw); i++) ((uint8_t*)&cbw)[i] = 0u;
-
-    cbw.dCBWSignature          = 0x43425355u;
-    cbw.dCBWTag                = 0x01020304u;
-    cbw.dCBWDataTransferLength = 36u;
-    cbw.bmCBWFlags             = 0x80u;
-    cbw.bCBWLUN                = 0u;
-    cbw.bCBWCBLength           = 6u;
-    cbw.CBWCB[0]               = 0x12u;
-    cbw.CBWCB[4]               = 36u;
-
-    int rc_cbw = ehci_run_bulk_transfer(kapi, op_base, async_qh, dev_addr, ep_out, mps,
-                                        0u, &cbw, sizeof(cbw), &t_out);
-
-    uint8_t inq[36];
-    for (int i = 0; i < 36; i++) inq[i] = 0u;
-    int rc_in = ehci_run_bulk_transfer(kapi, op_base, async_qh, dev_addr, ep_in, mps,
-                                       1u, inq, sizeof(inq), &t_in);
-
-    usb_msc_csw_t csw;
-    for (uint32_t i = 0; i < sizeof(csw); i++) ((uint8_t*)&csw)[i] = 0u;
-    int rc_csw = ehci_run_bulk_transfer(kapi, op_base, async_qh, dev_addr, ep_in, mps,
-                                        1u, &csw, sizeof(csw), &t_in);
-
-    kapi->printk("[EHCI-MSC] INQUIRY rc(cbw=%d,in=%d,csw=%d) status=%u\n",
-                 rc_cbw, rc_in, rc_csw, (uint32_t)csw.bCSWStatus);
-    ehci_test_scsi_storage(kapi, op_base, async_qh, dev_addr, ep_in, ep_out, mps, inq);
 }
 
 static void ehci_enumerate_port(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
@@ -848,7 +853,9 @@ static void ehci_enumerate_port(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* as
     kapi->printk("[EHCI-ENUM] SET_CONFIGURATION(%u) rc=%d\n", (uint32_t)cfg_val, rc);
 
     if (cur_if_class == 0x08u && ep_in_num != 0u && ep_out_num != 0u) {
-        ehci_test_scsi_inquiry(kapi, op_base, async_qh, new_addr, ep_in_num, ep_out_num, bulk_mps);
+        int msc_rc = ehci_msc_init(kapi, op_base, async_qh,
+                                   new_addr, ep_in_num, ep_out_num, bulk_mps);
+        kapi->printk("[EHCI-MSC] init rc=%d\n", msc_rc);
     }
 
     if (kbd_dev.ep_in != 0u) {
@@ -1125,7 +1132,7 @@ static int my_driver_read(void* buffer, uint32_t size) {
         #endif
     }
 
-    if (g_mouse_ready) {
+    if (g_mouse_ready && (poll_dbg_cnt & 3u) == 0u) {
         (void)ehci_mouse_poll_once(g_kapi, g_op_base, g_async_qh, &g_mouse);
     }
 
@@ -1255,6 +1262,30 @@ static int my_driver_control(const char* command, void* arg, uint32_t arg_size) 
         return ehci_run_bulk_transfer(g_kapi, g_op_base, g_async_qh,
                                       req->dev_addr, req->ep_num, req->max_pkt,
                                       req->is_in, req->buf, req->len, req->toggle);
+    }
+
+    if (ehci_string_equal(command, "usb_msc_count")) {
+        if (arg_size < sizeof(uint32_t)) return -1;
+        *(uint32_t*)arg = ehci_msc_get_count();
+        return 0;
+    }
+
+    if (ehci_string_equal(command, "usb_msc_info")) {
+        if (arg_size < sizeof(ehci_msc_info_req_t)) return -1;
+        ehci_msc_info_req_t* req = (ehci_msc_info_req_t*)arg;
+        return ehci_msc_get_info(req->dev_idx, &req->out_info);
+    }
+
+    if (ehci_string_equal(command, "usb_msc_read")) {
+        if (arg_size < sizeof(ehci_msc_rw_req_t)) return -1;
+        ehci_msc_rw_req_t* req = (ehci_msc_rw_req_t*)arg;
+        return ehci_msc_read10(req->dev_idx, req->lba, req->blocks, req->buf);
+    }
+
+    if (ehci_string_equal(command, "usb_msc_write")) {
+        if (arg_size < sizeof(ehci_msc_rw_req_t)) return -1;
+        ehci_msc_rw_req_t* req = (ehci_msc_rw_req_t*)arg;
+        return ehci_msc_write10(req->dev_idx, req->lba, req->blocks, req->buf);
     }
 
     return -1;

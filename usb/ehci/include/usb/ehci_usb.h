@@ -132,6 +132,30 @@ typedef struct {
     uint16_t bulk_mps;
 } ehci_usb_dev_info_t;
 
+/* USB Mass Storage aygıt özeti (lsblk / mount için) */
+typedef struct {
+    uint8_t  active;
+    uint8_t  dev_addr;
+    uint32_t last_lba;
+    uint32_t blk_size;
+    char     vendor[9];
+    char     product[17];
+} ehci_msc_info_t;
+
+/* ops->control("usb_msc_info", arg, sizeof(ehci_msc_info_req_t)) */
+typedef struct {
+    uint32_t        dev_idx;
+    ehci_msc_info_t out_info;
+} ehci_msc_info_req_t;
+
+/* ops->control("usb_msc_read" / "usb_msc_write", arg, sizeof(ehci_msc_rw_req_t)) */
+typedef struct {
+    uint32_t dev_idx;
+    uint32_t lba;
+    uint16_t blocks;
+    void*    buf;
+} ehci_msc_rw_req_t;
+
 /* ops->control("usb_find_dev", arg, sizeof(ehci_usb_find_req_t)) */
 typedef struct {
     uint16_t            vid;          /* 0 = herhangi bir VID */
@@ -170,6 +194,17 @@ int ehci_run_control_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* asyn
 int ehci_run_bulk_transfer(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
                            uint8_t dev_addr, uint8_t ep_num, uint16_t max_pkt,
                            uint8_t is_in, void* buf, uint32_t len, uint8_t* toggle);
+
+int ehci_msc_init(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
+                  uint8_t dev_addr, uint8_t ep_in, uint8_t ep_out, uint16_t bulk_mps);
+
+int ehci_msc_read10(uint32_t dev_idx, uint32_t lba, uint16_t blocks, void* out_buf);
+
+int ehci_msc_write10(uint32_t dev_idx, uint32_t lba, uint16_t blocks, const void* in_buf);
+
+uint32_t ehci_msc_get_count(void);
+
+int ehci_msc_get_info(uint32_t dev_idx, ehci_msc_info_t* out_info);
 
 int ehci_kbd_init(KernelAPI* kapi, uint32_t op_base, ehci_qh_t* async_qh,
                   ehci_hid_kbd_t* kbd);
