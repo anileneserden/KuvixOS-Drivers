@@ -3,3 +3,4 @@ build/
 .vscode/
 *.txt
 usb/ehci/ehci
+gpu/amd/radeon/5450/5450

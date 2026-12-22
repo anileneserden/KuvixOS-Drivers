@@ -1,0 +1,14 @@
+{
+    "name": "5450",
+    "output_file": "5450",
+    "type": "driver",
+    "sub_type": "kdf",
+    "version": "1.0.0",
+    "author": "Anıl Enes Erden",
+    "includeDirs": [
+        "include",
+        "/home/anil/.kuvix/sdk/include"
+    ],
+    "compiler_flags": "-O2 -Wall -Wextra -m64 -mcmodel=kernel -mno-red-zone -ffreestanding -fno-pie -fno-stack-protector -nostdlib",
+    "linker_flags": "-m elf_x86_64 -nostdlib -T linker.ld"
+}
