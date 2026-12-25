@@ -1122,8 +1122,8 @@ static int my_driver_read(void* buffer, uint32_t size) {
 
     if (!seen_first_read && g_kapi->printk) {
         seen_first_read = 1;
-        g_kapi->printk("[EHCI-READ-1] kbd_ready=%d mouse_ready=%d size=%u\n",
-                       g_kbd_ready, g_mouse_ready, size);
+        g_kapi->printk("[EHCI-READ-1] kbd_ready=%d mouse_ready=%d msc_count=%u size=%u\n",
+                       g_kbd_ready, g_mouse_ready, ehci_msc_get_count(), size);
     }
 
     if ((poll_dbg_cnt++ % 2000u) == 0u && g_kapi->printk) {
@@ -1195,6 +1195,93 @@ static int my_driver_write(const void* buffer, uint32_t size) {
     (void)buffer;
     (void)size;
     return 0;
+}
+
+static void ehci_buf_append(char* dst, uint32_t max_size, uint32_t* pos, const char* s) {
+    if (!dst || !pos || !s || max_size == 0u) return;
+    while (*s && (*pos + 1u) < max_size) {
+        dst[*pos] = *s++;
+        (*pos)++;
+    }
+    dst[*pos] = '\0';
+}
+
+static void ehci_buf_append_uint(char* dst, uint32_t max_size, uint32_t* pos, uint32_t val) {
+    char tmp[16];
+    int n = 0;
+    if (val == 0u) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0u && n < 15) {
+            tmp[n++] = (char)('0' + (val % 10u));
+            val /= 10u;
+        }
+    }
+    while (n > 0) {
+        ehci_buf_append(dst, max_size, pos, (const char[]){ tmp[--n], '\0' });
+    }
+}
+
+static void ehci_buf_append_hex16(char* dst, uint32_t max_size, uint32_t* pos, uint16_t val) {
+    static const char hex[] = "0123456789abcdef";
+    char tmp[5];
+    tmp[0] = hex[(val >> 12) & 0xFu];
+    tmp[1] = hex[(val >> 8)  & 0xFu];
+    tmp[2] = hex[(val >> 4)  & 0xFu];
+    tmp[3] = hex[val & 0xFu];
+    tmp[4] = '\0';
+    ehci_buf_append(dst, max_size, pos, tmp);
+}
+
+static int ehci_format_usb_devs(char* out, uint32_t max_size) {
+    if (!out || max_size == 0u) return -1;
+    uint32_t pos = 0u;
+    out[0] = '\0';
+
+    for (uint32_t i = 0u; i < g_usb_dev_count; i++) {
+        const ehci_usb_dev_info_t* d = &g_usb_devs[i];
+        if (!d->active) continue;
+        ehci_buf_append(out, max_size, &pos, "addr=");
+        ehci_buf_append_uint(out, max_size, &pos, d->dev_addr);
+        ehci_buf_append(out, max_size, &pos, " ");
+        ehci_buf_append_hex16(out, max_size, &pos, d->vid);
+        ehci_buf_append(out, max_size, &pos, ":");
+        ehci_buf_append_hex16(out, max_size, &pos, d->pid);
+        ehci_buf_append(out, max_size, &pos, " class=");
+        ehci_buf_append_hex16(out, max_size, &pos, d->if_class);
+        ehci_buf_append(out, max_size, &pos, " ep_in=");
+        ehci_buf_append_uint(out, max_size, &pos, d->ep_in);
+        ehci_buf_append(out, max_size, &pos, " ep_out=");
+        ehci_buf_append_uint(out, max_size, &pos, d->ep_out);
+        ehci_buf_append(out, max_size, &pos, "\n");
+    }
+    return (int)pos;
+}
+
+static int ehci_format_msc_list(char* out, uint32_t max_size) {
+    if (!out || max_size == 0u) return -1;
+    uint32_t pos = 0u;
+    out[0] = '\0';
+
+    uint32_t cnt = ehci_msc_get_count();
+    for (uint32_t i = 0u; i < cnt; i++) {
+        ehci_msc_info_t info;
+        if (ehci_msc_get_info(i, &info) != 0 || !info.active) continue;
+        ehci_buf_append(out, max_size, &pos, "msc");
+        ehci_buf_append_uint(out, max_size, &pos, i);
+        ehci_buf_append(out, max_size, &pos, " addr=");
+        ehci_buf_append_uint(out, max_size, &pos, info.dev_addr);
+        ehci_buf_append(out, max_size, &pos, " vendor='");
+        ehci_buf_append(out, max_size, &pos, info.vendor);
+        ehci_buf_append(out, max_size, &pos, "' product='");
+        ehci_buf_append(out, max_size, &pos, info.product);
+        ehci_buf_append(out, max_size, &pos, "' last_lba=");
+        ehci_buf_append_uint(out, max_size, &pos, info.last_lba);
+        ehci_buf_append(out, max_size, &pos, " blk=");
+        ehci_buf_append_uint(out, max_size, &pos, info.blk_size);
+        ehci_buf_append(out, max_size, &pos, "\n");
+    }
+    return (int)pos;
 }
 
 static int ehci_string_equal(const char* left, const char* right) {
@@ -1279,13 +1366,23 @@ static int my_driver_control(const char* command, void* arg, uint32_t arg_size) 
     if (ehci_string_equal(command, "usb_msc_read")) {
         if (arg_size < sizeof(ehci_msc_rw_req_t)) return -1;
         ehci_msc_rw_req_t* req = (ehci_msc_rw_req_t*)arg;
+        if (!req->buf || req->blocks == 0u) return -1;
         return ehci_msc_read10(req->dev_idx, req->lba, req->blocks, req->buf);
     }
 
     if (ehci_string_equal(command, "usb_msc_write")) {
         if (arg_size < sizeof(ehci_msc_rw_req_t)) return -1;
         ehci_msc_rw_req_t* req = (ehci_msc_rw_req_t*)arg;
+        if (!req->buf || req->blocks == 0u) return -1;
         return ehci_msc_write10(req->dev_idx, req->lba, req->blocks, req->buf);
+    }
+
+    if (ehci_string_equal(command, "usb_devs")) {
+        return ehci_format_usb_devs((char*)arg, arg_size);
+    }
+
+    if (ehci_string_equal(command, "usb_msc_list")) {
+        return ehci_format_msc_list((char*)arg, arg_size);
     }
 
     return -1;
